@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.egg-info/
+.pytest_cache/
+
+# Local virtual environment
+.venv/
+
+# PyInstaller build outputs
+build/
+debug_build/
+debug_dist/
+dist/
+*.spec
+
+# Local WorkBuddy project data
+.workbuddy/
+
+# Generated deliverables and test previews
+DouDou_Python_Source.zip
+*_preview.png
+
+# Common OS/editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
