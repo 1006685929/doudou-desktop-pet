@@ -7,11 +7,13 @@ from pathlib import Path
 from typing import Any
 
 from pet_stats import default_stats_path
+from water_reminder import ReminderHours
 
 
 MIN_PET_SIZE = 120
 MAX_PET_SIZE = 480
 DEFAULT_PET_SIZE = 240
+SOUND_MODES = {"all": "全部开启", "reminder": "仅提醒", "mute": "静音"}
 
 
 class PetSettingsStore:
@@ -56,3 +58,26 @@ class PetSettingsStore:
 
     def save_reminder_enabled(self, enabled: bool) -> bool:
         return self._save_value("reminder_enabled", bool(enabled))
+
+
+    def load_reminder_hours(self) -> ReminderHours:
+        value = self._load().get("reminder_hours")
+        if isinstance(value, dict):
+            start, end, days = value.get("start"), value.get("end"), value.get("days")
+            if (type(start) is int and type(end) is int and 0 <= start <= end <= 23
+                    and isinstance(days, list) and days
+                    and all(type(day) is int and 0 <= day <= 6 for day in days)):
+                return ReminderHours(start, end, tuple(sorted(set(days))))
+        return ReminderHours()
+
+    def save_reminder_hours(self, hours: ReminderHours) -> bool:
+        return self._save_value("reminder_hours", {
+            "start": hours.start, "end": hours.end, "days": list(hours.days),
+        })
+
+    def load_sound_mode(self) -> str:
+        value = self._load().get("sound_mode")
+        return value if isinstance(value, str) and value in SOUND_MODES else "all"
+
+    def save_sound_mode(self, mode: str) -> bool:
+        return mode in SOUND_MODES and self._save_value("sound_mode", mode)

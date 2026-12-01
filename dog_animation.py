@@ -4,44 +4,171 @@ from __future__ import annotations
 
 import math
 import random
+from pathlib import Path
 
 from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QBrush, QColor, QFont, QPainter, QPainterPath, QPen, QPolygonF
+from PySide6.QtGui import QBrush, QColor, QFont, QPainter, QPainterPath, QPen, QPixmap
 
-from pet_state_machine import IdleAction, PetState
+from pet_state_machine import HANDSHAKE_SECONDS, IdleAction, PetState
 
 
 class DogAnimator:
     TRANSITION_SECONDS = 0.28
+    BLINK_SECONDS = 0.20
+    STROKE_HOLD_SECONDS = 0.48
+    WALK_PIXELS_PER_FRAME = 5.5
+    PACE_PIXELS_PER_FRAME = 3.2
+    POSE_FRAME_SECONDS = 0.13
+    SETTLE_SECONDS = POSE_FRAME_SECONDS * 4
+    STRETCH_FRAMES = (0, 1, 2, 3, 3, 3, 3, 2, 1, 0)
+    HANDSHAKE_FRAMES = (0, 1, 2, 3, 2, 3, 2, 1, 0)
+    # 测量每格中角色轮廓，统一居中和脚底高度。
+    ACTION_BOUNDS = (
+        ((57, 27, 290, 297), (52, 30, 287, 297), (56, 45, 287, 297), (51, 43, 278, 298)),
+        ((54, 28, 283, 282), (54, 37, 285, 281), (38, 62, 273, 276), (10, 95, 300, 266)),
+        ((33, 22, 299, 264), (29, 37, 297, 265), (25, 36, 287, 265), (20, 24, 291, 267)),
+        ((52, 20, 288, 294), (48, 15, 282, 294), (39, 14, 275, 294), (33, 10, 268, 294)),
+    )
+
+    COMMAND_BOUNDS = (
+        ((95, 88, 382, 352), (70, 133, 366, 352), (63, 92, 353, 352)),
+        ((77, 54, 369, 332), (41, 70, 359, 334), (55, 59, 354, 333)),
+        ((91, 40, 350, 346), (78, 33, 336, 347), (66, 37, 329, 347)),
+    )
+    COMMAND_CLIPS = {
+        "feed": (0, 0.0, 0.19, (0, 1, 2, 1, 2)),
+        "bark": (1, 0.0, 0.13, (0, 1, 1, 2)),
+        "wake": (2, SETTLE_SECONDS, 0.23, (0, 1, 1, 2)),
+    }
 
     def __init__(self, initial_state: PetState):
         self.time = 0.0
+        self.walk_phase = 0.0
+        self.walk_direction = 1
+        self.walking_to_stop = False
+        self.drag_tilt = 0.0
+        self._drag_impulse = 0.0
         self.state = initial_state
         self.previous_state = None
         self.transition_elapsed = self.TRANSITION_SECONDS
-        self.idle_action = IdleAction.REST
+        self._idle_action = IdleAction.REST
+        self._returning_from_handshake = False
+        self._rising_from_sit = False
+        self.idle_elapsed = 0.0
         self.happy_reason = "pat"
+        self.pet_reaction_started: float | None = None
+        self.stroke_until = 0.0
+        self.pet_lids = 0.0
+        self.pet_pose_row = 1
+        self.command_clip: tuple[str, float] | None = None
         self.food_name = ""
         self.food_elapsed = 10.0
         self.hearts: list[dict[str, float]] = []
         self.random = random.Random()
+        self._blink_delay = self.random.uniform(3.0, 7.0)
+        asset_dir = Path(__file__).resolve().parent / "assets"
+        self.sprites = [
+            QPixmap(str(asset_dir / f"doudou_pose_{index}.png"))
+            for index in range(9)
+        ]
+        walk_sheet = QPixmap(str(asset_dir / "doudou_walk_cycle.png"))
+        self.walk_frames = []
+        if not walk_sheet.isNull():
+            for row in range(2):
+                for column in range(4):
+                    x = column * walk_sheet.width() // 4
+                    y = row * walk_sheet.height() // 2
+                    self.walk_frames.append(walk_sheet.copy(x, y, 440, 440))
+        self.action_sheet = QPixmap(str(asset_dir / "doudou_action_sequences.png"))
+        self.command_sheet = QPixmap(str(asset_dir / "doudou_command_sequences.png"))
+        self.blink_sheet = QPixmap(str(asset_dir / "doudou_blink_cycle.png"))
+
+    @property
+    def idle_action(self) -> IdleAction:
+        return self._idle_action
+
+    @idle_action.setter
+    def idle_action(self, action: IdleAction) -> None:
+        if action != self._idle_action:
+            self._rising_from_sit = (
+                self.state == PetState.IDLE and self._idle_action == IdleAction.SIT
+                and action == IdleAction.REST
+            )
+            self._returning_from_handshake = (
+                self._idle_action == IdleAction.HANDSHAKE and action == IdleAction.SIT
+            )
+            self._idle_action = action
 
     def set_state(self, state: PetState) -> None:
         if state == self.state:
             return
         self.previous_state = self.state
         self.state = state
+        self._rising_from_sit = False
+        self.command_clip = None
+        if state != PetState.HAPPY:
+            self.pet_reaction_started = None
+            self.stroke_until = 0.0
+            self.pet_lids = 0.0
         self.transition_elapsed = 0.0
+        if state != PetState.DRAG:
+            self._drag_impulse = 0.0
+        if state not in (PetState.WALK, PetState.IDLE):
+            self.walking_to_stop = False
 
     def advance(self, dt: float) -> None:
         self.time += dt
-        self.transition_elapsed = min(self.TRANSITION_SECONDS, self.transition_elapsed + dt)
+        self.transition_elapsed += dt
+        if self._can_blink():
+            self._blink_delay -= dt
+        elif self._blink_delay <= 0:
+            self._blink_delay = self.random.uniform(3.0, 7.0)
+        if self._blink_delay <= -self.BLINK_SECONDS:
+            self._blink_delay = self.random.uniform(3.0, 7.0)
+        lids_target = 2.0 if self.state == PetState.HAPPY and self.time < self.stroke_until else 0.0
+        lid_step = dt / 0.11
+        self.pet_lids += max(-lid_step, min(lid_step, lids_target - self.pet_lids))
+        self.drag_tilt += (self._drag_impulse - self.drag_tilt) * -math.expm1(-18 * dt)
+        self._drag_impulse *= math.exp(-11 * dt)
         self.food_elapsed += dt
         for heart in self.hearts:
             heart["life"] -= dt * 0.75
             heart["y"] -= dt * 28
             heart["x"] += math.sin(self.time * 5) * dt * heart["drift"]
         self.hearts = [heart for heart in self.hearts if heart["life"] > 0]
+
+    def advance_walk(self, dx: float, *, pacing: bool) -> None:
+        if dx == 0:
+            return
+        self.walk_direction = 1 if dx > 0 else -1
+        step = self.PACE_PIXELS_PER_FRAME if pacing else self.WALK_PIXELS_PER_FRAME
+        self.walk_phase += abs(dx) / step
+
+    def follow_drag(self, dx: float) -> None:
+        if dx:
+            self._drag_impulse = max(-12.0, min(12.0, dx * 0.45))
+
+    def start_command_action(self, action: str) -> None:
+        self.command_clip = (action, self.time)
+
+    def start_pet_reaction(self, *, continuous: bool = False) -> None:
+        self.command_clip = None
+        self.happy_reason = "pat"
+        if self.pet_reaction_started is None:
+            self.pet_pose_row = int(
+                self.previous_state != PetState.IDLE or self.idle_action != IdleAction.REST
+            )
+        if not continuous or self.pet_reaction_started is None:
+            self.pet_reaction_started = self.time
+        if continuous:
+            self.stroke_until = self.time + self.STROKE_HOLD_SECONDS
+
+    def continue_stroking(self) -> None:
+        if self.state == PetState.HAPPY and self.happy_reason == "pat" and self.time < self.stroke_until:
+            self.stroke_until = self.time + self.STROKE_HOLD_SECONDS
+
+    def end_stroking(self) -> None:
+        self.stroke_until = 0.0
 
     def emit_hearts(self, count: int = 5) -> None:
         for index in range(count):
@@ -55,6 +182,7 @@ class DogAnimator:
     def show_food(self, name: str) -> None:
         self.food_name = name
         self.food_elapsed = 0.0
+        self.start_command_action("feed")
 
     @staticmethod
     def _heart_path(x: float, y: float, size: float) -> QPainterPath:
@@ -64,7 +192,32 @@ class DogAnimator:
         return path
 
     def paint(self, painter: QPainter, mouse_near: bool, direction: int) -> None:
-        """旧姿态与新姿态交叉淡化，避免状态切换时突然换图。"""
+        """优先播放动作的中间姿势，其余状态之间短暂淡化。"""
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        painter.save()
+        if self.state == PetState.DRAG or self.previous_state == PetState.DRAG:
+            painter.translate(120, 195)
+            painter.rotate(self.drag_tilt)
+            if self.state != PetState.DRAG:
+                settle = min(1.0, self.transition_elapsed / 0.26)
+                compression = 0.055 * math.sin(math.pi * settle)
+                painter.scale(1 + compression / 2, 1 - compression)
+            painter.translate(-120, -195)
+
+        self._draw_pose(painter, mouse_near, direction)
+        painter.restore()
+        self._draw_effects(painter)
+
+    def _draw_pose(self, painter: QPainter, mouse_near: bool, direction: int) -> None:
+        if self._draw_command_action(painter) or self._draw_pet_reaction(painter) or self._draw_idle_blink(painter):
+            return
+        if not self.walking_to_stop and self._draw_action_sequence(painter):
+            return
+
+        if self.walking_to_stop:
+            self._draw_dog(painter, PetState.WALK, mouse_near, direction)
+            return
+
         progress = min(1.0, self.transition_elapsed / self.TRANSITION_SECONDS)
         eased = 1.0 - (1.0 - progress) ** 3
         if self.previous_state is not None and progress < 1.0:
@@ -79,175 +232,179 @@ class DogAnimator:
         else:
             self.previous_state = None
             self._draw_dog(painter, self.state, mouse_near, direction)
-        self._draw_effects(painter)
+
+    def _can_blink(self) -> bool:
+        return (
+            self.state == PetState.IDLE
+            and self.idle_action in (IdleAction.REST, IdleAction.SIT)
+            and not self.walking_to_stop
+            and self.command_clip is None
+            and self.transition_elapsed >= self.SETTLE_SECONDS
+            and (self.previous_state != PetState.SLEEP or self.transition_elapsed >= 2 * self.SETTLE_SECONDS)
+            and (
+                (self.idle_action != IdleAction.SIT and not self._rising_from_sit)
+                or self.idle_elapsed >= self.SETTLE_SECONDS
+            )
+        )
+
+    def _draw_pet_reaction(self, painter: QPainter) -> bool:
+        if (self.state != PetState.HAPPY or self.happy_reason != "pat"
+                or self.pet_reaction_started is None or self.blink_sheet.isNull()):
+            return False
+        elapsed = self.time - self.pet_reaction_started
+        glance = 2.5 * math.sin(math.pi * min(1.0, elapsed / 0.33))
+        lift = glance * (1 - self.pet_lids / 2)
+        self._draw_eye_frame(painter, row=self.pet_pose_row, frame=round(self.pet_lids), lift=lift)
+        return True
+
+    def _draw_idle_blink(self, painter: QPainter) -> bool:
+        if self.blink_sheet.isNull() or not self._can_blink():
+            return False
+        elapsed = -self._blink_delay
+        frame = 0
+        if 0 <= elapsed < self.BLINK_SECONDS:
+            frame = 2 if 0.06 <= elapsed < 0.14 else 1
+        self._draw_eye_frame(painter, row=int(self.idle_action == IdleAction.SIT), frame=frame)
+        return True
+
+    def _draw_eye_frame(self, painter: QPainter, *, row: int, frame: int, lift: float = 0.0) -> None:
+        bottom = 443 if row else 466
+        source = QRectF(frame * 512 + 72, row * 512 + 30, 373, bottom - 26)
+        scale = 0.43
+        width, height = source.width() * scale, source.height() * scale
+        breath = (1 - math.cos(self.time * 2.8)) * 0.8
+        target = QRectF(120 - width / 2, 213 - height - breath - lift, width, height + breath + lift)
+        painter.drawPixmap(target, self.blink_sheet, source)
+
+    def _draw_command_action(self, painter: QPainter) -> bool:
+        if self.command_clip is None or self.command_sheet.isNull():
+            return False
+        action, started = self.command_clip
+        row, delay, frame_seconds, frames = self.COMMAND_CLIPS[action]
+        elapsed = self.time - started - delay
+        if elapsed < 0:
+            return False
+
+        index = int(elapsed / frame_seconds)
+        if index >= len(frames) and action == "wake":
+            self.command_clip = None
+            return False
+        # 开心状态结束前定格在动作的收势图，避免跳回通用跳跃姿势。
+        frame = frames[min(index, len(frames) - 1)]
+        left, top, right, bottom = self.COMMAND_BOUNDS[row][frame]
+        x = frame * self.command_sheet.width() // 3
+        y = row * self.command_sheet.height() // 3
+        source = QRectF(x + left - 4, y + top - 4, right - left + 8, bottom - top + 8)
+        width, height = source.width() * 0.60, source.height() * 0.60
+        target = QRectF(120 - width / 2, 213 - height, width, height)
+        painter.drawPixmap(target, self.command_sheet, source)
+        return True
+
+    def _draw_action_sequence(self, painter: QPainter) -> bool:
+        if self.action_sheet.isNull():
+            return False
+
+        elapsed = self.transition_elapsed
+        step = int(elapsed / self.POSE_FRAME_SECONDS)
+        if self.state == PetState.SLEEP:
+            row, frame = 1, min(3, step)
+        elif self.previous_state == PetState.SLEEP and step < 4 and self.state != PetState.DRAG:
+            row, frame = 1, 3 - step
+        elif self.state == PetState.IDLE and self.idle_action == IdleAction.REST:
+            row, frame = 0, 0
+            if self.previous_state == PetState.SLEEP and step < 8:
+                frame = max(0, 7 - step)
+            elif self._rising_from_sit:
+                frame = max(0, 3 - int(self.idle_elapsed / self.POSE_FRAME_SECONDS))
+        elif self.state == PetState.IDLE and self.idle_action == IdleAction.SIT:
+            row, frame = 0, min(3, int(self.idle_elapsed / self.POSE_FRAME_SECONDS))
+            if self._returning_from_handshake:
+                frame = 3
+        elif self.state == PetState.IDLE and self.idle_action == IdleAction.HANDSHAKE:
+            row = 3
+            step = int(self.idle_elapsed * len(self.HANDSHAKE_FRAMES) / HANDSHAKE_SECONDS)
+            frame = self.HANDSHAKE_FRAMES[min(step, len(self.HANDSHAKE_FRAMES) - 1)]
+        elif self.state == PetState.IDLE and self.idle_action == IdleAction.STRETCH:
+            row = 2
+            step = int(self.idle_elapsed / self.POSE_FRAME_SECONDS)
+            frame = self.STRETCH_FRAMES[min(step, len(self.STRETCH_FRAMES) - 1)]
+        else:
+            return False
+
+        left, top, right, bottom = self.ACTION_BOUNDS[row][frame]
+        cell_x = frame * self.action_sheet.width() // 4
+        cell_y = row * self.action_sheet.height() // 4
+        padding = 4
+        source = QRectF(cell_x + left - padding, cell_y + top - padding,
+                        right - left + padding * 2, bottom - top + padding * 2)
+        scale = 0.70
+        width, height = source.width() * scale, source.height() * scale
+        target = QRectF(120 - width / 2, 211 - height + padding * scale, width, height)
+        if self.state == PetState.SLEEP and elapsed >= self.SETTLE_SECONDS:
+            breath = (1 - math.cos((elapsed - self.SETTLE_SECONDS) * 2.5)) * 1.4
+            target.adjust(-breath * 0.3, -breath, breath * 0.3, 0)
+        elif self.state == PetState.IDLE and self.idle_action in (IdleAction.REST, IdleAction.SIT):
+            breath = (1 - math.cos(self.time * 2.8)) * 0.8
+            target.adjust(0, -breath, 0, 0)
+        painter.drawPixmap(target, self.action_sheet, source)
+        return True
 
     def _draw_dog(self, painter: QPainter, state: PetState, mouse_near: bool, direction: int) -> None:
-        painter.save()
-        outline_color = QColor("#513B31")
-        golden = QColor("#D9A05B")
-        light_golden = QColor("#EDBD78")
-        cream = QColor("#FFF0D2")
-        ear_brown = QColor("#815236")
-        outline = QPen(outline_color, 3.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
-
-        lying = state == PetState.SLEEP
-        sitting = state == PetState.HUNGRY or (state == PetState.IDLE and self.idle_action == IdleAction.SIT)
-        stretching = state == PetState.IDLE and self.idle_action == IdleAction.STRETCH
         pacing = state == PetState.IDLE and self.idle_action == IdleAction.PACE
         walking = state == PetState.WALK or pacing
-        happy = state == PetState.HAPPY
-        enjoying = happy and self.happy_reason == "pat"
-
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(65, 45, 35, 28))
-        painter.drawEllipse(QRectF(48, 204, 144, 17))
-
-        speed = 10
-        bob = math.sin(self.time * speed) * (3 if walking else 0.8)
-        if lying:
-            bob = 18 + math.sin(self.time * 2) * 1.2
-        elif happy:
-            bob = -abs(math.sin(self.time * 8)) * 12
+        if walking:
+            pose = 2
+        elif state == PetState.SLEEP:
+            pose = 4
+        elif state == PetState.HAPPY:
+            pose = 3
+        elif state == PetState.HUNGRY:
+            pose = 7
         elif state == PetState.DRAG:
-            bob = -5
-        painter.translate(0, bob)
-        if state == PetState.DRAG:
-            painter.translate(120, 120)
-            painter.rotate(math.sin(self.time * 5) * 4)
-            painter.translate(-120, -120)
-        elif state == PetState.WALK:
-            painter.translate(120, 120)
-            painter.rotate(direction * 1.8)
-            painter.translate(-120, -120)
-
-        # 尾巴：指针位于小狗身上或开心时加速摇摆。
-        fast_wag = mouse_near or happy
-        tail_wave = math.sin(self.time * (15 if fast_wag else 5)) * (18 if fast_wag else 10)
-        tail = QPainterPath(QPointF(162, 174 if lying else 166))
-        tail.cubicTo(209, 174, 212 + tail_wave, 128, 187 + tail_wave, 116)
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.setPen(QPen(outline_color, 24, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-        painter.drawPath(tail)
-        painter.setPen(QPen(golden, 16, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-        painter.drawPath(tail)
-
-        # 身体姿态。
-        painter.setPen(outline)
-        painter.setBrush(QBrush(golden))
-        if lying:
-            painter.drawEllipse(QRectF(56, 138, 126, 63))
-        elif stretching:
-            painter.drawRoundedRect(QRectF(52, 125, 140, 76), 35, 35)
-        elif sitting:
-            painter.drawRoundedRect(QRectF(69, 104, 102, 102), 43, 43)
+            pose = 8
+        elif self.idle_action == IdleAction.HANDSHAKE:
+            pose = 6
+        elif self.idle_action == IdleAction.STRETCH:
+            pose = 5
+        elif self.idle_action == IdleAction.SIT:
+            pose = 1
         else:
-            painter.drawEllipse(QRectF(65, 104, 110, 101))
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QBrush(cream))
-        if not lying and not stretching:
-            painter.drawEllipse(QRectF(88, 133, 64, 63))
+            pose = 1
 
-        # 步行帧：两条腿按正弦相位交替；伸懒腰时前爪向前伸。
-        step = math.sin(self.time * speed) * (9 if walking else 0)
-        paw_y = 181 if lying else (181 if stretching else 174)
-        painter.setPen(outline)
-        painter.setBrush(QBrush(light_golden))
-        left_paw_x = 45 if stretching else (68 if lying else 75)
-        right_paw_x = 130 if lying else 126
-        painter.drawRoundedRect(QRectF(left_paw_x, paw_y + max(0, step), 42, 29), 15, 15)
-        painter.drawRoundedRect(QRectF(right_paw_x, paw_y + max(0, -step), 42, 29), 15, 15)
-        painter.setPen(QPen(outline_color, 2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-        for x in (left_paw_x + 14, left_paw_x + 27):
-            painter.drawLine(QPointF(x, 194), QPointF(x, 200))
-        for x in (right_paw_x + 13, right_paw_x + 26):
-            painter.drawLine(QPointF(x, 194), QPointF(x, 200))
-
-        # 鼠标靠近时抬头，睡觉时低头；伸懒腰时头部向前倾。
-        head_drop = 24 if lying else (14 if stretching else (-4 if mouse_near else 0))
-        head_shift = -13 if stretching else 0
+        sprite = self.sprites[pose]
+        target = QRectF(13, 13, 214, 214)
+        if walking and self.walk_frames:
+            frame = int(self.walk_phase) % len(self.walk_frames)
+            sprite = self.walk_frames[frame]
+            target = QRectF(2, 8, 236, 236)
+        elif state == PetState.HAPPY:
+            elapsed = self.transition_elapsed
+            hop = min(1.0, elapsed / 0.65)
+            target.translate(0, -48 * hop * (1 - hop))
+            squash = 4 * math.sin(math.pi * min(1.0, max(0.0, elapsed - 0.58) / 0.2))
+            target.adjust(-squash * 0.55, squash, squash * 0.55, 0)
+        elif state == PetState.HUNGRY:
+            breath = (1 - math.cos(self.time * 3)) * 1.3
+            target.adjust(-breath * 0.3, -breath, breath * 0.3, 0)
+        elif state == PetState.DRAG:
+            target.translate(0, -4)
+        elif state == PetState.SLEEP:
+            target.translate(0, math.sin(self.time * 2) * 2)
+        elif self.idle_action == IdleAction.HANDSHAKE:
+            target.translate(0, math.sin(self.idle_elapsed * 9) * 2)
+        if sprite.isNull():
+            return
         painter.save()
-        painter.translate(head_shift, head_drop)
-        painter.setPen(outline)
-        painter.setBrush(QBrush(ear_brown))
-        left_ear = QPainterPath(QPointF(61, 58))
-        left_ear.cubicTo(34, 45, 27, 74, 33, 111)
-        left_ear.cubicTo(37, 143, 61, 139, 70, 111)
-        left_ear.cubicTo(75, 88, 76, 67, 61, 58)
-        painter.drawPath(left_ear)
-        right_ear = QPainterPath(QPointF(179, 58))
-        right_ear.cubicTo(206, 45, 213, 74, 207, 111)
-        right_ear.cubicTo(203, 143, 179, 139, 170, 111)
-        right_ear.cubicTo(165, 88, 164, 67, 179, 58)
-        painter.drawPath(right_ear)
-
-        painter.setPen(outline)
-        painter.setBrush(QBrush(golden))
-        painter.drawEllipse(QRectF(45, 42, 150, 128))
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QBrush(cream))
-        blaze = QPainterPath(QPointF(108, 48))
-        blaze.cubicTo(113, 69, 105, 80, 111, 100)
-        blaze.lineTo(129, 100)
-        blaze.cubicTo(135, 80, 127, 69, 132, 48)
-        blaze.closeSubpath()
-        painter.drawPath(blaze)
-        painter.setBrush(QColor(129, 82, 54, 110))
-        painter.drawEllipse(QRectF(63, 76, 49, 49))
-
-        # 眯眼享受、睡觉和眨眼共用弯月眼帧。
-        blink = (self.time % 4.2) > 4.02
-        if lying or enjoying or blink:
-            painter.setPen(QPen(outline_color, 4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-            left_eye = QPainterPath(QPointF(75, 99))
-            left_eye.quadTo(88, 110 if not enjoying else 106, 101, 99)
-            right_eye = QPainterPath(QPointF(139, 99))
-            right_eye.quadTo(152, 110 if not enjoying else 106, 165, 99)
-            painter.drawPath(left_eye)
-            painter.drawPath(right_eye)
-        else:
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QBrush(QColor("#40332F")))
-            painter.drawEllipse(QRectF(78, 88, 20, 23))
-            painter.drawEllipse(QRectF(142, 88, 20, 23))
-            painter.setBrush(QBrush(Qt.GlobalColor.white))
-            painter.drawEllipse(QRectF(83, 92, 6, 7))
-            painter.drawEllipse(QRectF(147, 92, 6, 7))
-
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QBrush(cream))
-        painter.drawEllipse(QRectF(72, 105, 96, 57))
-        painter.setBrush(QColor(242, 137, 137, 75))
-        painter.drawEllipse(QRectF(58, 115, 27, 14))
-        painter.drawEllipse(QRectF(155, 115, 27, 14))
-        painter.setBrush(QBrush(QColor("#382E2A")))
-        painter.drawRoundedRect(QRectF(108, 115, 24, 17), 8, 8)
-        painter.setBrush(QBrush(Qt.GlobalColor.white))
-        painter.drawEllipse(QRectF(113, 118, 6, 4))
-        painter.setPen(QPen(outline_color, 2.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-        painter.drawLine(QPointF(120, 131), QPointF(120, 136))
-        mouth_left = QPainterPath(QPointF(120, 136))
-        mouth_left.quadTo(114, 145, 105, 138)
-        mouth_right = QPainterPath(QPointF(120, 136))
-        mouth_right.quadTo(126, 145, 135, 138)
-        painter.drawPath(mouth_left)
-        painter.drawPath(mouth_right)
-        if (happy or walking or state == PetState.HUNGRY) and not lying:
-            painter.setPen(QPen(outline_color, 2))
-            painter.setBrush(QBrush(QColor("#ED8C98")))
-            painter.drawRoundedRect(QRectF(112, 139, 17, 22), 7, 9)
-            painter.drawLine(QPointF(120.5, 148), QPointF(120.5, 157))
-
-        painter.setPen(QPen(outline_color, 2.5))
-        painter.setBrush(QBrush(QColor("#D95F59")))
-        painter.drawRoundedRect(QRectF(77, 153, 86, 15), 6, 6)
-        painter.setBrush(QBrush(QColor("#F5C44F")))
-        painter.drawEllipse(QRectF(111, 161, 19, 19))
-        painter.restore()
+        facing = self.walk_direction if walking else direction
+        if facing < 0 and (walking or state == PetState.DRAG):
+            painter.translate(240, 0)
+            painter.scale(-1, 1)
+        painter.drawPixmap(target, sprite, QRectF(sprite.rect()))
         painter.restore()
 
     def _draw_effects(self, painter: QPainter) -> None:
         painter.save()
-        if self.state == PetState.SLEEP:
+        if self.state == PetState.SLEEP and self.transition_elapsed >= self.SETTLE_SECONDS:
             painter.setFont(QFont("Microsoft YaHei UI", 15, QFont.Weight.Bold))
             for index, (x, y) in enumerate(((163, 62), (183, 39), (200, 18))):
                 color = QColor("#8D7BB8")
@@ -275,7 +432,7 @@ class DogAnimator:
             painter.setBrush(QBrush(color))
             painter.drawPath(self._heart_path(heart["x"], heart["y"], 17 * heart["life"] + 5))
 
-        if self.food_elapsed < 1.1 and self.food_name:
+        if self.command_sheet.isNull() and self.food_elapsed < 1.1 and self.food_name:
             progress = min(1.0, self.food_elapsed / 0.75)
             y = 12 + progress * 105
             painter.setOpacity(1.0 - max(0.0, self.food_elapsed - 0.8) / 0.3)

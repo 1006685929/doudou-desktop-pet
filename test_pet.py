@@ -3,21 +3,24 @@ import os
 import tempfile
 import unittest
 import wave
-from datetime import datetime
+from datetime import date, datetime, timedelta
+from unittest.mock import Mock, patch
 from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QEvent, QPointF, Qt
 from PySide6.QtGui import QMouseEvent
-from PySide6.QtWidgets import QApplication, QLabel, QLineEdit
+from PySide6.QtWidgets import QApplication, QDialog, QLabel, QLineEdit, QPushButton
 
+from pet_growth import Growth, GrowthStore
 from pet_settings import PetSettingsStore
-from pet_state_machine import IdleAction, PetState, PetStateMachine
+from pet_state_machine import HANDSHAKE_SECONDS, IdleAction, PetState, PetStateMachine
 from pet_stats import PetStats, StatsStore
-from pet_window import PetWindow, StatusDialog, resource_path
+from pet_window import BARK_SOUND, FEED_SOUND, LEVEL_SOUND, SLEEP_SOUND, WAKE_SOUND, PetWindow, StatusDialog, resource_path
 from water_reminder import (
     REMINDER_TEXT,
+    ReminderHours,
     ReminderSchedule,
     ReminderStore,
     WaterReminderController,
@@ -60,6 +63,57 @@ class StatsTests(unittest.TestCase):
             path.write_text("not-json", encoding="utf-8")
             stats = StatsStore(path).load()
             self.assertEqual(stats.affection, PetStats().affection)
+
+
+class GrowthTests(unittest.TestCase):
+    def test_age_uses_elapsed_calendar_days(self):
+        adopted = date(2026, 1, 1)
+        growth = Growth(adopted, adopted + timedelta(days=100), 0, 0, 0)
+        self.assertEqual(growth.age, "1 岁 2 个月 2 天")
+        self.assertEqual(growth.companion_day, 101)
+
+    def test_daily_caps_and_level_persist_across_restarts(self):
+        with tempfile.TemporaryDirectory() as root, patch("pet_growth.date") as clock:
+            day = date(2026, 12, 1)
+            clock.today.return_value = day
+            clock.fromisoformat.side_effect = date.fromisoformat
+            path = Path(root) / "growth.sqlite3"
+            store = GrowthStore(path)
+            for _ in range(12):
+                store.record("pat")
+            for _ in range(4):
+                store.record("feed")
+            self.assertEqual(store.growth.xp, 19)
+            self.assertEqual(store.growth.pets, 12)
+
+            clock.today.return_value = day + timedelta(days=1)
+            store = GrowthStore(path)
+            self.assertEqual(store.growth.adopted, day)
+            for _ in range(8):
+                store.record("pat")
+            self.assertEqual(store.record("feed"), (3, True))
+            self.assertEqual(GrowthStore(path).growth.level, 2)
+            self.assertIn(("2026-12-02", "升到 Lv. 2"), GrowthStore(path).growth.milestones)
+            self.assertIn(("2026-12-02", "解锁握手"), GrowthStore(path).read_journal().milestones)
+
+    def test_journal_shows_empty_days_and_keeps_older_milestones(self):
+        with tempfile.TemporaryDirectory() as root, patch("pet_growth.date") as clock:
+            adoption = date(2026, 11, 20)
+            clock.today.return_value = adoption
+            clock.fromisoformat.side_effect = date.fromisoformat
+            path = Path(root) / "growth.sqlite3"
+            store = GrowthStore(path)
+            store.record("feed", earns_xp=False)
+
+            today = adoption + timedelta(days=10)
+            clock.today.return_value = today
+            store = GrowthStore(path)
+            store.record("pat")
+            journal = store.read_journal()
+            self.assertEqual(len(journal.days), 7)
+            self.assertEqual((journal.days[0].day, journal.days[0].pets, journal.days[0].xp), (today, 1, 1))
+            self.assertEqual((journal.days[1].pets, journal.days[1].feeds, journal.days[1].xp), (0, 0, 0))
+            self.assertIn((adoption.isoformat(), "首次投喂"), journal.milestones)
 
 
 class StateMachineTests(unittest.TestCase):
@@ -198,6 +252,30 @@ class ReminderDialogTests(unittest.TestCase):
             self.assertEqual(store.load_last_acknowledged(), "")
             controller.shutdown()
 
+    def test_snooze_stops_repeat_and_reopens_same_slot_at_deadline(self):
+        with tempfile.TemporaryDirectory() as root:
+            now = datetime(2026, 12, 1, 9)
+            store = ReminderStore(Path(root) / "reminders.json")
+            controller = WaterReminderController(store=store, now_provider=lambda: now)
+            self.addCleanup(self.app.sendPostedEvents, None, QEvent.Type.DeferredDelete)
+            self.addCleanup(controller.deleteLater)
+            self.addCleanup(controller.shutdown)
+            controller.check_now()
+            slot = controller.current_slot
+            controller.dialog.snoozed.emit(5)
+            self.assertFalse(controller.dialog.isVisible())
+            self.assertFalse(controller.dialog.repeat_timer.isActive())
+            self.assertEqual(store.load_last_acknowledged(), "")
+            now += timedelta(minutes=4)
+            controller.check_now()
+            self.assertIsNone(controller.current_slot)
+            now += timedelta(minutes=1)
+            controller.check_now()
+            self.assertEqual(controller.current_slot, slot)
+            self.assertTrue(controller.dialog.isVisible())
+            controller.dialog.confirm()
+            self.assertEqual(store.load_last_acknowledged(), slot)
+
     def test_reminder_content_is_text(self):
         dialog = WaterReminderDialog("test")
         self.assertIn(REMINDER_TEXT, [label.text() for label in dialog.findChildren(QLabel)])
@@ -223,6 +301,19 @@ class SettingsTests(unittest.TestCase):
             store.save_pet_size(240)
             self.assertFalse(store.load_reminder_enabled())
 
+    def test_reminder_hours_persist_and_filter_weekdays(self):
+        hours = ReminderHours(10, 16, (0, 1, 2, 3, 4))
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "settings.json"
+            self.assertTrue(PetSettingsStore(path).save_reminder_hours(hours))
+            self.assertEqual(PetSettingsStore(path).load_reminder_hours(), hours)
+        self.assertIsNone(ReminderSchedule.due_slot(datetime(2026, 12, 5, 10), None, hours=hours))
+        self.assertIsNone(ReminderSchedule.due_slot(datetime(2026, 12, 1, 9), None, hours=hours))
+        self.assertEqual(
+            ReminderSchedule.due_slot(datetime(2026, 12, 1, 10), None, hours=hours),
+            "2026-12-01T10:00",
+        )
+
     def test_bark_asset_is_valid_wave(self):
         path = resource_path("assets/dog_bark.wav")
         with wave.open(str(path), "rb") as sound:
@@ -230,8 +321,15 @@ class SettingsTests(unittest.TestCase):
             self.assertEqual(sound.getsampwidth(), 2)
             self.assertGreater(sound.getnframes(), 1000)
             duration = sound.getnframes() / sound.getframerate()
-            self.assertGreater(duration, 0.6)
+            self.assertGreater(duration, 0.4)
             self.assertLess(duration, 0.9)
+
+    def test_scene_assets_are_short_pcm_wave(self):
+        for asset in (FEED_SOUND, WAKE_SOUND, LEVEL_SOUND, SLEEP_SOUND):
+            with self.subTest(asset=asset), wave.open(str(resource_path(asset)), "rb") as sound:
+                self.assertEqual((sound.getnchannels(), sound.getsampwidth()), (1, 2))
+                self.assertLess(sound.getnframes() / sound.getframerate(), 2)
+                self.assertTrue(any(sound.readframes(sound.getnframes())))
 
 
 class WindowTests(unittest.TestCase):
@@ -249,7 +347,7 @@ class WindowTests(unittest.TestCase):
         self.pet = PetWindow(store, sleep_after=60, reminder_store=reminders, settings_store=settings)
         self.pet.timer.stop()
         self.pet.reminders.timer.stop()
-        self.pet.sound_enabled = False
+        self.pet.sound_mode = "mute"
         self.pet.show()
 
     def tearDown(self):
@@ -257,6 +355,8 @@ class WindowTests(unittest.TestCase):
         self.pet.reminders.shutdown()
         self.pet.tray.hide()
         self.pet.close()
+        self.pet.deleteLater()
+        self.app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         self.app.processEvents()
         self.temporary.cleanup()
 
@@ -267,12 +367,102 @@ class WindowTests(unittest.TestCase):
         self.assertEqual(self.pet.machine.state, PetState.HAPPY)
         self.assertTrue(self.pet.store.path.exists())
 
+    def test_bark_waits_for_audio_and_does_not_restart_playback(self):
+        from PySide6.QtMultimedia import QSoundEffect
+
+        effect = Mock(spec=QSoundEffect)
+        effect.isPlaying.return_value = False
+        effect.status.return_value = QSoundEffect.Status.Loading
+        self.pet._effects[BARK_SOUND] = effect
+        self.pet.sound_mode = "all"
+        self.pet.bark()
+        self.pet.bark()
+        effect.play.assert_not_called()
+
+        effect.status.return_value = QSoundEffect.Status.Ready
+        self.pet._play_pending_sound()
+        effect.play.assert_called_once()
+        effect.isPlaying.return_value = True
+        self.pet.bark()
+        effect.play.assert_called_once()
+        effect.stop.assert_not_called()
+
+    def test_scene_audio_and_level_up_take_distinct_paths(self):
+        with patch.object(self.pet, "play_sound") as play:
+            self.pet.feed()
+            play.assert_called_once_with(FEED_SOUND)
+            play.reset_mock()
+            self.pet.feed()
+            play.assert_not_called()
+
+            self.pet.machine.request_sleep()
+            self.pet.machine.request_sleep()
+            play.assert_called_once_with(SLEEP_SOUND)
+            play.reset_mock()
+            self.pet.execute_command("叫醒")
+            play.assert_called_once_with(WAKE_SOUND)
+            play.reset_mock()
+            with patch.object(self.pet.growth_store, "record", return_value=(1, True)):
+                self.pet.pat()
+            play.assert_called_once_with(LEVEL_SOUND)
+
+    def test_reminder_only_and_mute_filter_sound(self):
+        effect = Mock()
+        from PySide6.QtMultimedia import QSoundEffect
+
+        effect.status.return_value = QSoundEffect.Status.Ready
+        self.pet._effects[BARK_SOUND] = effect
+        self.pet.set_sound_mode("reminder")
+        self.pet.bark()
+        self.pet.play_sound(FEED_SOUND)
+        effect.play.assert_not_called()
+        self.pet.bark(reminder=True)
+        effect.play.assert_called_once()
+        self.assertEqual(self.pet.settings_store.load_sound_mode(), "reminder")
+        self.pet.set_sound_mode("mute")
+        effect.stop.assert_called_once()
+        self.pet.bark(reminder=True)
+        effect.play.assert_called_once()
+
+    def test_interaction_feedback_and_full_pet(self):
+        self.pet.pat()
+        self.assertIn("好感度 +0.4", self.pet._bubble_text)
+        self.assertEqual(self.pet.growth_store.growth.xp, 1)
+        self.pet.stats.satiety = 95
+        self.pet.feed()
+        self.assertIn("饱食度 +5.0", self.pet._bubble_text)
+        self.assertEqual(self.pet.growth_store.growth.xp, 4)
+        self.pet.feed()
+        self.assertIn("已经吃饱", self.pet._bubble_text)
+        self.pet.stats.satiety = 99.5
+        self.pet.feed()
+        self.assertIn("饱食度 +0.5", self.pet._bubble_text)
+        self.assertEqual(self.pet.growth_store.refresh().feeds, 3)
+        self.assertEqual(self.pet.growth_store.growth.xp, 4)
+
     def test_continuous_stroke_is_petting(self):
         affection = self.pet.stats.affection
         for point in ((80, 100), (135, 100), (70, 100), (135, 100)):
             self.pet._track_stroke(QPointF(*point))
         self.assertAlmostEqual(self.pet.stats.affection, affection + 1.0)
         self.assertEqual(self.pet.machine.state, PetState.HAPPY)
+
+    def test_stroking_closes_eyes_until_the_pointer_stops(self):
+        animator = self.pet.animator
+        self.pet.pat()
+        animator.advance(0.25)
+        self.assertEqual(animator.pet_lids, 0)
+        self.pet.pat(continuous=True)
+        animator.advance(0.25)
+        self.assertEqual(animator.pet_lids, 2)
+        animator.continue_stroking()
+        animator.advance(0.35)
+        self.assertEqual(animator.pet_lids, 2)
+        animator.advance(0.20)
+        self.assertGreater(animator.pet_lids, 0)
+        self.assertLess(animator.pet_lids, 2)
+        animator.advance(0.25)
+        self.assertEqual(animator.pet_lids, 0)
 
     def test_commands(self):
         self.assertTrue(self.pet.execute_command("坐下"))
@@ -311,7 +501,6 @@ class WindowTests(unittest.TestCase):
         self.pet.machine.idle_action = IdleAction.REST
         self.pet._update_movement(2.0)
         self.assertEqual((self.pet.x(), self.pet.y()), (target_x, target_y))
-        self.assertFalse(self.pet._landing)
 
     def test_manual_size_scaling_and_persistence(self):
         self.pet.set_pet_size(320)
@@ -337,7 +526,7 @@ class WindowTests(unittest.TestCase):
         self.assertFalse(hasattr(self.pet, "_cursor_motion_remaining"))
         self.assertFalse(hasattr(self.pet, "tts"))
         self.pet.bark()
-        self.assertIsNone(self.pet.bark_effect)
+        self.assertEqual(self.pet._effects, {})
         self.pet.tick()  # 若仍在读取全局鼠标，这里会直接失败。
 
     def test_walk_reverses_at_screen_edge(self):
@@ -350,19 +539,22 @@ class WindowTests(unittest.TestCase):
         self.assertEqual(self.pet._direction, 1)
 
     def test_reminder_moves_pet_to_center_until_confirmed(self):
+        area = self.pet.current_screen_area()
+        origin = (area.left() + 20, area.top() + 30)
+        self.pet._set_position(*origin)
         self.pet.reminders.show_reminder("2026-12-01T09:00")
         self.assertTrue(self.pet._reminder_active)
+        self.assertFalse(self.pet.reminders.dialog.isVisible())
         area = self.pet.current_screen_area()
         self.pet._update_movement(2.0)
         expected_x = area.center().x() - self.pet.width() / 2
         expected_y = area.center().y() - self.pet.height() / 2
         self.assertAlmostEqual(self.pet._exact_x, expected_x)
         self.assertAlmostEqual(self.pet._exact_y, expected_y)
+        self.assertTrue(self.pet.reminders.dialog.isVisible())
         self.pet.reminders.dialog.confirm()
         self.assertFalse(self.pet._reminder_active)
-        self.assertTrue(self.pet._landing)
-        self.pet._update_movement(2.0)
-        self.assertEqual(self.pet.y(), area.bottom() - self.pet.height() + 1)
+        self.assertEqual((self.pet.x(), self.pet.y()), origin)
 
     def test_all_states_and_idle_actions_render(self):
         for state in PetState:
@@ -394,12 +586,78 @@ class WindowTests(unittest.TestCase):
                 self.assertLessEqual(dialog.y() + dialog.height(), self.pet.y() - 8)
                 self.assertGreaterEqual(dialog.x(), area.left())
                 self.assertLessEqual(dialog.x() + dialog.width(), area.right() + 1)
-                if dialog.windowTitle().startswith("指挥"):
-                    editor = dialog.findChild(QLineEdit)
-                    self.assertIsNotNone(editor)
-                    editor.setText("坐下")
-                    self.assertEqual(dialog.textValue(), "坐下")
                 dialog.close()
+
+    def test_command_dialog_buttons_execute_without_typing(self):
+        dialog = self.pet._create_command_dialog()
+        self.assertIsNone(dialog.findChild(QLineEdit))
+        buttons = {button.text(): button for button in dialog.findChildren(QPushButton)}
+        self.assertEqual(set(buttons), {
+            "坐下", "伸懒腰", "散步", "睡觉",
+            "回到右下角", "投喂", "叫一个", "握手 · Lv. 2 解锁", "关闭",
+        })
+        self.assertFalse(buttons["握手 · Lv. 2 解锁"].isEnabled())
+        self.assertFalse(self.pet.execute_command("握手"))
+        dialog.show()
+        buttons["坐下"].click()
+        self.assertEqual(self.pet.machine.idle_action, IdleAction.SIT)
+        self.assertEqual(buttons["坐下"].text(), "站起来")
+        buttons["坐下"].click()
+        self.assertEqual(self.pet.machine.idle_action, IdleAction.REST)
+        self.assertEqual(buttons["坐下"].text(), "坐下")
+        self.assertEqual(dialog.result(), 0)
+        self.assertTrue(dialog.isVisible())
+        buttons["散步"].click()
+        self.assertEqual(self.pet.machine.state, PetState.WALK)
+        self.assertEqual(buttons["散步"].text(), "停止散步")
+        buttons["散步"].click()
+        self.assertEqual(self.pet.machine.state, PetState.IDLE)
+        self.assertEqual(buttons["散步"].text(), "散步")
+        self.pet.machine.request_sleep()
+        self.assertEqual(buttons["睡觉"].text(), "叫醒")
+        buttons["睡觉"].click()
+        self.assertEqual(self.pet.machine.state, PetState.IDLE)
+        self.assertEqual(buttons["睡觉"].text(), "睡觉")
+        self.assertTrue(dialog.isVisible())
+        buttons["关闭"].click()
+        self.assertFalse(dialog.isVisible())
+
+    def test_level_two_unlocks_handshake_and_plays_a_timed_pose(self):
+        yesterday = date.today() - timedelta(days=1)
+        store = self.pet.growth_store
+        with patch("pet_growth.date") as clock:
+            clock.today.return_value = yesterday
+            clock.fromisoformat.side_effect = date.fromisoformat
+            for _ in range(10):
+                store.record("pat")
+            for _ in range(3):
+                store.record("feed")
+        for _ in range(8):
+            self.pet.pat()
+        self.pet.stats.satiety = 90
+        self.pet.feed()
+        self.assertIn("解锁握手", self.pet._bubble_text)
+        self.pet.growth_store = GrowthStore(store.path)
+
+        dialog = self.pet._create_command_dialog()
+        dialog.show()
+        button = next(button for button in dialog.findChildren(QPushButton) if button.text() == "握手")
+        self.assertTrue(button.isEnabled())
+        button.click()
+        self.assertEqual(self.pet.machine.idle_action, IdleAction.HANDSHAKE)
+        self.assertTrue(dialog.isVisible())
+
+        self.pet.animator.idle_action = IdleAction.HANDSHAKE
+        self.pet.animator.advance(self.pet.animator.TRANSITION_SECONDS)
+        resting_frame = self.pet.grab().toImage()
+        self.pet.animator.idle_elapsed = 0.6
+        raised_frame = self.pet.grab().toImage()
+        self.assertNotEqual(bytes(resting_frame.constBits()), bytes(raised_frame.constBits()))
+
+        for _ in range(round(HANDSHAKE_SECONDS / 0.1) + 1):
+            self.pet.machine.update(0.1, self.pet.stats)
+        self.assertEqual(self.pet.machine.idle_action, IdleAction.SIT)
+        dialog.deleteLater()
 
     def test_dialog_relocates_when_pet_is_at_screen_top(self):
         area = self.pet.current_screen_area()

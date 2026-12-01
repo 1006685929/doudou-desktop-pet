@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import math
 import random
+import sqlite3
 import sys
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, QTimer, QUrl
+from PySide6.QtCore import QObject, QPoint, QPointF, QRectF, Qt, QTimer, QUrl
 from PySide6.QtGui import (
     QAction,
+    QActionGroup,
     QBrush,
     QColor,
     QFont,
@@ -24,30 +26,40 @@ from PySide6.QtGui import (
 from PySide6.QtMultimedia import QSoundEffect
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
+    QDialogButtonBox,
+    QFormLayout,
+    QGridLayout,
     QDialog,
     QHBoxLayout,
     QInputDialog,
     QLabel,
+    QListWidget,
     QMenu,
     QProgressBar,
     QPushButton,
+    QSpinBox,
     QSystemTrayIcon,
     QVBoxLayout,
     QWidget,
 )
 
 from dog_animation import DogAnimator
-from pet_settings import MAX_PET_SIZE, MIN_PET_SIZE, PetSettingsStore
+from pet_growth import HANDSHAKE_LEVEL, GrowthStore, XP_PER_LEVEL
+from pet_settings import MAX_PET_SIZE, MIN_PET_SIZE, SOUND_MODES, PetSettingsStore
 from pet_state_machine import IdleAction, PetState, PetStateMachine
 from pet_stats import PetStats, StatsStore
-from water_reminder import ReminderStore, WaterReminderController
+from water_reminder import ReminderHours, ReminderStore, WaterReminderController
 
 
 APP_NAME = "豆豆 - 交互桌面小狗"
 WINDOW_SIZE = 240  # 绘制逻辑坐标；实际窗口可按比例缩放
-# 真实犬吠录音：Mixkit "Dog barking twice"，Mixkit Free SFX License。
-# https://mixkit.co/free-sound-effects/dog/ （资源 177，已转换为 16 位 PCM）
+# 犬吠录音：Freesound / Sadiquecat / Dog bark 2（CC0）。
 BARK_SOUND = "assets/dog_bark.wav"
+FEED_SOUND = "assets/dog_chew.wav"
+WAKE_SOUND = "assets/dog_yawn.wav"
+SLEEP_SOUND = "assets/dog_snore.wav"
+LEVEL_SOUND = "assets/level_up.wav"
 
 
 def resource_path(relative: str) -> Path:
@@ -94,6 +106,18 @@ class StatusDialog(QDialog):
         self.setWindowTitle("豆豆的状态")
         self.setMinimumWidth(300)
         layout = QVBoxLayout(self)
+        growth = pet.growth_store.refresh()
+        remaining = XP_PER_LEVEL - growth.xp % XP_PER_LEVEL
+        layout.addWidget(QLabel(
+            f"豆豆 · {growth.age} · Lv. {growth.level}\n"
+            f"陪伴第 {growth.companion_day} 天 · 距升级 {remaining} 经验\n"
+            f"累计抚摸 {growth.pets} 次 · 投喂 {growth.feeds} 次"
+        ))
+        if pet.growth_store.last_error:
+            layout.addWidget(QLabel("暂时无法读取成长档案"))
+        elif growth.milestones:
+            history = "\n".join(f"{day}  {event}" for day, event in growth.milestones)
+            layout.addWidget(QLabel(f"最近里程碑\n{history}"))
         self.state_label = QLabel()
         layout.addWidget(self.state_label)
         self.bars: dict[str, QProgressBar] = {}
@@ -124,10 +148,43 @@ class StatusDialog(QDialog):
         self.hint_label = QLabel()
         self.hint_label.setWordWrap(True)
         layout.addWidget(self.hint_label)
+        journal_button = QPushButton("成长日记")
+        journal_button.clicked.connect(self.open_journal)
+        layout.addWidget(journal_button)
         close_button = QPushButton("知道啦")
         close_button.clicked.connect(self.accept)
         layout.addWidget(close_button)
         self.refresh()
+
+    def open_journal(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("豆豆的成长日记")
+        layout = QVBoxLayout(dialog)
+        try:
+            journal = self.pet.growth_store.read_journal()
+        except (sqlite3.Error, ValueError):
+            layout.addWidget(QLabel("暂时无法读取成长日记"))
+        else:
+            layout.addWidget(QLabel("最近 7 天"))
+            daily = QGridLayout()
+            for column, heading in enumerate(("日期", "抚摸", "投喂", "经验")):
+                daily.addWidget(QLabel(heading), 0, column)
+            for row, entry in enumerate(journal.days, start=1):
+                day = entry.day.strftime("%m-%d")
+                for column, value in enumerate((day, entry.pets, entry.feeds, f"+{entry.xp}")):
+                    daily.addWidget(QLabel(str(value)), row, column)
+            layout.addLayout(daily)
+            layout.addWidget(QLabel("成长里程碑"))
+            milestones = QListWidget(dialog)
+            milestones.addItems([f"{day}  {event}" for day, event in journal.milestones])
+            milestones.setFixedHeight(105)
+            layout.addWidget(milestones)
+        close_button = QPushButton("关闭", dialog)
+        close_button.clicked.connect(dialog.close)
+        layout.addWidget(close_button)
+        self.pet._place_dialog_near_pet(dialog)
+        dialog.exec()
+        dialog.deleteLater()
 
     def refresh(self):
         self.state_label.setText(f"当前状态：{self.pet.machine.state.value}")
@@ -150,10 +207,15 @@ class PetWindow(QWidget):
         self.store = stats_store or StatsStore()
         self.settings_store = settings_store or PetSettingsStore()
         self.stats: PetStats = self.store.load()
+        self.growth_store = GrowthStore(self.store.path.with_name("growth.sqlite3"))
+        self._stroke_affection = 0.0
+        self._stroke_feedback_until = 0.0
         self.machine = PetStateMachine(sleep_after=sleep_after)
         self.animator = DogAnimator(self.machine.state)
-        self.sound_enabled = True
-        self.bark_effect: QSoundEffect | None = None
+        self.sound_mode = self.settings_store.load_sound_mode()
+        self._effects: dict[str, QSoundEffect] = {}
+        self._active_sound: tuple[str, bool] | None = None
+        self._sound_pending = False
 
         self.setWindowTitle(APP_NAME)
         self.setWindowIcon(create_dog_icon())
@@ -174,12 +236,12 @@ class PetWindow(QWidget):
         self._cursor_near = False
         self._direction = random.choice((-1, 1))
         self._exact_x = 0.0
+        self._walk_velocity = 0.0
         self._exact_y = 0.0
-        self._landing = False
-        self._drop_velocity = 0.0
         self._bubble_text = ""
         self._bubble_remaining = 0.0
         self._reminder_active = False
+        self._reminder_origin: tuple[float, float] | None = None
 
         self._press_pos = QPoint()
         self._drag_offset = QPoint()
@@ -199,11 +261,14 @@ class PetWindow(QWidget):
         self.move_to_initial_position()
 
         # 整点提醒独立于宠物状态机，确认前不会被抚摸、睡眠或菜单操作取消。
-        self.reminders = WaterReminderController(self, store=reminder_store)
+        self.reminders = WaterReminderController(
+            self, store=reminder_store, hours=self.settings_store.load_reminder_hours(), defer_dialog=True,
+        )
         self.reminders.set_enabled(self.reminder_action.isChecked())
         self.reminders.reminder_started.connect(self._on_reminder_started)
         self.reminders.reminder_acknowledged.connect(self._on_reminder_acknowledged)
         self.reminders.reminder_repeat.connect(self._on_reminder_repeat)
+        self.reminders.reminder_snoozed.connect(self._on_reminder_snoozed)
 
         self.timer = QTimer(self)
         self.timer.setInterval(40)
@@ -239,8 +304,17 @@ class PetWindow(QWidget):
         custom_size_action = QAction("自定义大小…", self)
         custom_size_action.triggered.connect(self.choose_custom_size)
         size_menu.addAction(custom_size_action)
-        self.sound_action = QAction("狗叫声音", self, checkable=True, checked=True)
-        self.sound_action.triggered.connect(self.set_sound_enabled)
+        sounds_menu = QMenu("声音", menu)
+        self.sound_actions = QActionGroup(sounds_menu)
+        self.sound_actions.setExclusive(True)
+        for mode, label in SOUND_MODES.items():
+            action = sounds_menu.addAction(label)
+            action.setCheckable(True)
+            action.setChecked(self.sound_mode == mode)
+            self.sound_actions.addAction(action)
+            action.triggered.connect(
+                lambda checked=False, value=mode: self.set_sound_mode(value),
+            )
         self.reminder_action = QAction(
             "整点喝水提醒",
             self,
@@ -259,8 +333,9 @@ class PetWindow(QWidget):
         menu.addAction(home_action)
         menu.addMenu(size_menu)
         menu.addSeparator()
-        menu.addAction(self.sound_action)
+        menu.addMenu(sounds_menu)
         menu.addAction(self.reminder_action)
+        menu.addAction("喝水提醒设置…", self.open_reminder_settings)
         menu.addAction(self.sleep_action)
         menu.addAction(self.top_action)
         menu.addSeparator()
@@ -335,57 +410,128 @@ class PetWindow(QWidget):
             self.set_pet_size(size)
 
     def return_to_corner(self):
+        self._walk_velocity = 0.0
+        self.animator.walking_to_stop = False
         area = self.current_screen_area()
-        self._landing = False
-        self._drop_velocity = 0.0
         self._set_position(
             area.right() - self.width() - 24,
             area.bottom() - self.height() + 1,
         )
         self.show_bubble("主人，我回到右下角啦～")
 
-    def bark(self):
-        """只播放本地狗叫，不使用任何人声语音或联网服务。"""
-        if not self.sound_enabled:
-            return
-        if self.bark_effect is None:
-            self.bark_effect = QSoundEffect(self)
-            self.bark_effect.setSource(QUrl.fromLocalFile(str(resource_path(BARK_SOUND))))
-            self.bark_effect.setLoopCount(1)
-            self.bark_effect.setVolume(0.75)
-        self.bark_effect.stop()
-        self.bark_effect.play()
+    def bark(self, *, reminder: bool = False):
+        self.play_sound(BARK_SOUND, reminder=reminder)
 
-    def set_sound_enabled(self, enabled: bool):
-        self.sound_enabled = bool(enabled)
-        self.sound_action.setChecked(self.sound_enabled)
-        if not enabled and self.bark_effect is not None:
-            self.bark_effect.stop()
-        self.show_bubble("主人，狗叫声音开啦～" if enabled else "狗叫声音已关闭")
-        if enabled:
-            self.bark()
+    def play_sound(self, asset: str, *, reminder: bool = False):
+        if self.sound_mode == "mute" or (self.sound_mode == "reminder" and not reminder):
+            return
+        if self._active_sound is not None:
+            active_asset, active_reminder = self._active_sound
+            if self._sound_pending or self._effects[active_asset].isPlaying():
+                if active_reminder or (not reminder and (asset != LEVEL_SOUND or active_asset == asset)):
+                    return
+                self._stop_sound()
+        effect = self._effects.get(asset)
+        if effect is None:
+            effect = QSoundEffect(self)
+            self._effects[asset] = effect
+            effect.setLoopCount(1)
+            effect.setVolume(0.75)
+            effect.statusChanged.connect(self._play_pending_sound)
+            effect.setSource(QUrl.fromLocalFile(str(resource_path(asset))))
+        self._active_sound = asset, reminder
+        self._sound_pending = True
+        self._play_pending_sound()
+
+    def _play_pending_sound(self):
+        if not self._sound_pending or self._active_sound is None:
+            return
+        effect = self._effects[self._active_sound[0]]
+        status = effect.status()
+        if status in (QSoundEffect.Status.Ready, QSoundEffect.Status.Error):
+            self._sound_pending = False
+        if status == QSoundEffect.Status.Ready:
+            effect.play()
+
+    def set_sound_mode(self, mode: str):
+        self.sound_mode = mode
+        self._stop_sound()
+        if self.settings_store.save_sound_mode(mode):
+            self.show_bubble(f"声音：{SOUND_MODES[mode]}")
+        else:
+            self.show_bubble("声音已切换，暂时无法保存设置")
+
+    def open_reminder_settings(self):
+        hours = self.reminders.hours
+        dialog = QDialog(self)
+        dialog.setWindowTitle("喝水提醒设置")
+        layout = QFormLayout(dialog)
+        start, end = QSpinBox(), QSpinBox()
+        for field, hour in ((start, hours.start), (end, hours.end)):
+            field.setRange(0, 23)
+            field.setSuffix(":00")
+            field.setValue(hour)
+        layout.addRow("首个整点", start)
+        layout.addRow("最后一个整点", end)
+        days_row = QHBoxLayout()
+        days = [QCheckBox(label) for label in "一二三四五六日"]
+        for day, checkbox in enumerate(days):
+            checkbox.setChecked(day in hours.days)
+            days_row.addWidget(checkbox)
+        layout.addRow("星期", days_row)
+        error = QLabel()
+        layout.addRow(error)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel,
+        )
+        layout.addRow(buttons)
+
+        def save():
+            selected_days = tuple(day for day, checkbox in enumerate(days) if checkbox.isChecked())
+            if start.value() > end.value() or not selected_days:
+                error.setText("请选择至少一天，且首个整点不能晚于最后一个整点。")
+                return
+            updated = ReminderHours(start.value(), end.value(), selected_days)
+            if not self.settings_store.save_reminder_hours(updated):
+                error.setText("暂时无法保存提醒设置。")
+                return
+            self.reminders.hours = updated
+            self.reminders.previous_check = None
+            dialog.accept()
+
+        buttons.accepted.connect(save)
+        buttons.rejected.connect(dialog.reject)
+        self._place_dialog_near_pet(dialog)
+        dialog.exec()
 
     def set_reminder_enabled(self, enabled: bool):
-        """右键开关整点提醒，选择会保存到下次启动。"""
+        """右键开关整点调度，并保存选择。"""
         enabled = bool(enabled)
-        was_active = self._reminder_active
         self.reminders.set_enabled(enabled)
         self.reminder_action.setChecked(enabled)
         self.settings_store.save_reminder_enabled(enabled)
-        if not enabled and was_active:
-            self._reminder_active = False
-            self._landing = True
-            self._drop_velocity = 0.0
+        if not enabled and self._reminder_active:
+            self._restore_reminder_position()
         self.show_bubble("整点喝水提醒已开启" if enabled else "整点喝水提醒已关闭")
 
     def _on_reminder_started(self, slot: str):
+        self._reminder_origin = self._exact_x, self._exact_y
         self._reminder_active = True
-        self._landing = False
-        self.machine.wake()
         self.machine.request_walk()
-        self.show_bubble("主人，该喝水休息啦！", 5.0)
-        self._place_reminder_dialog()
-        self.bark()
+
+    def _restore_reminder_position(self):
+        if self._active_sound is not None and self._active_sound[1]:
+            self._stop_sound()
+        self._reminder_active = False
+        self.machine.request_idle_action(IdleAction.SIT)
+        if self._reminder_origin is not None:
+            self._set_position(*self._reminder_origin)
+            self._reminder_origin = None
+            self._update_movement(0.0)
+
+    def _on_reminder_snoozed(self, minutes: int):
+        self._restore_reminder_position()
+        self.show_bubble(f"{minutes} 分钟后再提醒")
 
     def _place_reminder_dialog(self):
         """优先把提醒框放在小狗上方，空间不足时放到侧面。"""
@@ -406,15 +552,12 @@ class PetWindow(QWidget):
         dialog.move(x, y)
 
     def _on_reminder_acknowledged(self, slot: str):
-        self._reminder_active = False
-        self._landing = True
-        self._drop_velocity = 0.0
-        self._respond("主人真棒，休息好再继续～")
+        self._restore_reminder_position()
+        self.show_bubble("主人真棒，休息好再继续～")
 
     def _on_reminder_repeat(self):
         self.show_bubble("主人，还没确认喝水休息哦～", 5.0)
         self._place_reminder_dialog()
-        self.bark()
 
     def show_bubble(self, text: str, seconds: float = 2.4):
         self._bubble_text = text
@@ -423,10 +566,16 @@ class PetWindow(QWidget):
 
     def _on_notification(self, text: str):
         self.show_bubble(text)
-        self.bark()
+
+    def wake(self) -> bool:
+        if not self.machine.wake():
+            return False
+        self.animator.start_command_action("wake")
+        self.play_sound(WAKE_SOUND)
+        return True
 
     def greet(self):
-        self.machine.on_pat()
+        self.machine.on_pat(greeting=True)
         self.animator.emit_hearts()
         self.show_bubble("主人，我来啦！汪～")
         self.bark()
@@ -459,87 +608,168 @@ class PetWindow(QWidget):
         y = max(area.top() + margin, min(y, area.bottom() - height - margin + 1))
         dialog.move(x, y)
 
-    def _create_command_dialog(self) -> QInputDialog:
-        """创建可定位的指令窗口，而不是使用系统自动居中的静态弹窗。"""
-        dialog = QInputDialog(self)
+    def _create_command_dialog(self) -> QDialog:
+        dialog = QDialog(self)
         dialog.setWindowTitle("指挥豆豆")
-        dialog.setLabelText(
-            "坐下 / 伸懒腰 / 散步 / 停下 / 睡觉 / 叫醒\n"
-            "回到右下角 / 投喂 / 叫一个 / 你好"
-        )
-        dialog.setInputMode(QInputDialog.InputMode.TextInput)
-        dialog.setTextValue("")
-        dialog.setMinimumWidth(380)
+        layout = QGridLayout(dialog)
+
+        commands = ("坐下", "伸懒腰", "散步", "睡觉", "回到右下角", "投喂", "叫一个", "握手")
+        buttons = {}
+        self.growth_store.refresh()
+
+        def posture_command():
+            sitting = self.machine.state == PetState.IDLE and self.machine.idle_action == IdleAction.SIT
+            return "站起来" if sitting else "坐下"
+
+        def refresh_posture():
+            label = posture_command()
+            if buttons["坐下"].text() != label:
+                buttons["坐下"].setText(label)
+
+        def refresh(*_):
+            refresh_posture()
+            state = self.machine.state
+            buttons["散步"].setText("停止散步" if state == PetState.WALK else "散步")
+            buttons["睡觉"].setText("叫醒" if state == PetState.SLEEP else "睡觉")
+            unlocked = self.growth_store.growth.level >= HANDSHAKE_LEVEL
+            buttons["握手"].setEnabled(unlocked)
+            buttons["握手"].setText("握手" if unlocked else f"握手 · Lv. {HANDSHAKE_LEVEL} 解锁")
+
+        def select(command: str):
+            if command == "坐下":
+                command = posture_command()
+            elif command == "散步" and self.machine.state == PetState.WALK:
+                command = "停下"
+            elif command == "睡觉" and self.machine.state == PetState.SLEEP:
+                command = "叫醒"
+            self.execute_command(command)
+            refresh()
+
+        for index, command in enumerate(commands):
+            button = QPushButton(command, dialog)
+            button.setMinimumSize(110, 34)
+            button.setAutoDefault(False)
+            button.clicked.connect(lambda checked=False, value=command: select(value))
+            buttons[command] = button
+            layout.addWidget(button, index // 2, index % 2)
+
+        refresh()
+        connection = self.machine.state_changed.connect(refresh)
+        tick_connection = self.timer.timeout.connect(refresh_posture)
+        dialog.destroyed.connect(lambda: QObject.disconnect(connection))
+        dialog.destroyed.connect(lambda: QObject.disconnect(tick_connection))
+        close_button = QPushButton("关闭", dialog)
+        close_button.setAutoDefault(False)
+        close_button.clicked.connect(dialog.close)
+        layout.addWidget(close_button, (len(commands) + 1) // 2, 0, 1, 2)
         self._place_dialog_near_pet(dialog)
         return dialog
 
     def open_command_dialog(self):
         dialog = self._create_command_dialog()
-        accepted = dialog.exec()
-        text = dialog.textValue()
-        if accepted and text.strip():
-            self.execute_command(text)
+        dialog.exec()
+        dialog.deleteLater()
 
     def execute_command(self, command: str) -> bool:
         text = command.strip().replace("豆豆", "").strip(" ，。！!,.~～")
         if not text:
             return False
-        if "坐下" in text or text == "坐":
+        if "握手" in text:
+            if self.growth_store.growth.level < HANDSHAKE_LEVEL:
+                self.show_bubble(f"握手将在 Lv. {HANDSHAKE_LEVEL} 解锁")
+                return False
+            self.machine.request_idle_action(IdleAction.HANDSHAKE)
+            self.show_bubble("来，把爪爪给你！")
+        elif "坐下" in text or text == "坐":
             self.machine.request_idle_action(IdleAction.SIT)
-            self._respond("主人，我坐好啦！")
+            self.show_bubble("主人，我坐好啦！")
+        elif text in ("站起来", "站立", "起来"):
+            self.machine.request_idle_action(IdleAction.REST)
+            self.show_bubble("主人，我站起来啦！")
         elif "伸懒腰" in text:
             self.machine.request_idle_action(IdleAction.STRETCH)
-            self._respond("主人，看我伸个懒腰！")
+            self.show_bubble("主人，看我伸个懒腰！")
         elif any(word in text for word in ("散步", "走走")):
             self.machine.request_walk()
-            self._respond("主人，去散步啦！")
+            self.show_bubble("主人，去散步啦！")
         elif any(word in text for word in ("停下", "别动", "站住")):
             self.machine.request_idle_action(IdleAction.REST)
-            self._respond("主人，我不动啦！")
+            self.show_bubble("主人，我不动啦！")
         elif "睡觉" in text or "晚安" in text:
             self.machine.request_sleep()
         elif any(word in text for word in ("叫醒", "起床", "醒醒")):
-            self.machine.wake()
+            self.wake()
         elif any(word in text for word in ("回到右下角", "回右下角", "回到角落", "回来")):
             self.return_to_corner()
             self.bark()
         elif any(word in text for word in ("投喂", "吃饭", "吃东西")):
             self.feed("狗粮", 28.0)
         elif any(word in text for word in ("叫一个", "汪汪", "说话", "你好", "在吗")):
-            self.pat()
-            self._respond("主人！汪汪！")
+            if not self.pat(nuzzle=False):
+                self.show_bubble("主人！汪汪！")
+                self.bark()
+            if self.machine.state == PetState.HAPPY:
+                self.animator.start_command_action("bark")
         else:
-            self._respond("主人，这个我还没学会")
+            self.show_bubble("主人，这个我还没学会")
             return False
         return True
 
-    def _respond(self, text: str):
-        self.show_bubble(text)
-        self.bark()
-
     # ---------- 数值行为 ----------
-    def pat(self, continuous: bool = False):
+    def pat(self, continuous: bool = False, *, nuzzle: bool = True) -> bool:
         if self.machine.state == PetState.SLEEP:
             self.show_bubble("Zzz… 双击叫醒我")
-            return
-        self.machine.on_pat()
+            return False
+        self.machine.on_pat(greeting=not nuzzle)
+        if nuzzle:
+            self.animator.start_pet_reaction(continuous=continuous)
+        before = self.stats.affection
         self.stats.adjust(
             affection=1.0 if continuous else 0.4,
             mood=4.0 if continuous else 2.0,
         )
         self.animator.emit_hearts(6 if continuous else 3)
-        message = random.choice(("主人，好舒服呀～", "主人，再摸一下～", "豆豆最喜欢主人～"))
-        self.show_bubble(message)
-        if not continuous:
-            self.bark()
-        self._save_elapsed = 8.0  # 重要互动后尽快落盘
+        gained = self.stats.affection - before
+        if continuous:
+            now = time.monotonic()
+            if now > self._stroke_feedback_until:
+                self._stroke_affection = 0.0
+            self._stroke_affection += gained
+            self._stroke_feedback_until = now + 2.4
+            gained = self._stroke_affection
+        else:
+            self._stroke_feedback_until = 0.0
+        feedback = f"好感度 +{gained:.1f}" if gained >= 0.05 else "豆豆很享受你的抚摸"
+        self._save_elapsed = 8.0
+        return self._show_growth_feedback("pat", feedback)
+
+    def _show_growth_feedback(self, action: str, feedback: str, *, earns_xp: bool = True) -> bool:
+        earned, leveled_up = self.growth_store.record(action, earns_xp=earns_xp)
+        if leveled_up:
+            self.animator.emit_hearts(12)
+            level = self.growth_store.growth.level
+            message = f"豆豆升到 Lv. {level}！"
+            if level == HANDSHAKE_LEVEL:
+                message = f"升到 Lv. {level}，解锁握手！"
+            self.show_bubble(message, 4.0)
+            self.play_sound(LEVEL_SOUND)
+        else:
+            self.show_bubble(f"{feedback} · 经验 +{earned}" if earned else feedback)
+        return leveled_up
 
     def feed(self, food: str = "狗粮", amount: float = 28.0):
+        before = self.stats.satiety
+        if before >= 99.95:
+            self._show_growth_feedback("feed", "豆豆已经吃饱啦", earns_xp=False)
+            return
         self.stats.adjust(satiety=amount, mood=7.0, energy=3.0, affection=1.2)
         self.machine.on_feed()
         self.animator.show_food(food)
         self.animator.emit_hearts(5)
-        self._respond(f"主人，{food}真好吃！")
+        gained = self.stats.satiety - before
+        feedback = f"{food} · 饱食度 {gained:+.1f}"
+        if not self._show_growth_feedback("feed", feedback, earns_xp=gained >= 1.0):
+            self.play_sound(FEED_SOUND)
         self.store.save(self.stats)
 
     def show_status(self):
@@ -548,7 +778,7 @@ class PetWindow(QWidget):
         dialog.exec()
 
     def toggle_sleep(self):
-        if not self.machine.wake():
+        if not self.wake():
             self.machine.request_sleep()
 
     def save_stats(self):
@@ -556,6 +786,12 @@ class PetWindow(QWidget):
 
     # ---------- 状态、运动与自动保存 ----------
     def _on_state_changed(self, old_state: PetState, new_state: PetState):
+        if new_state == PetState.SLEEP:
+            self.play_sound(SLEEP_SOUND)
+        elif old_state == PetState.SLEEP and self._active_sound == (SLEEP_SOUND, False):
+            self._stop_sound()
+        if new_state == PetState.DRAG:
+            self._walk_velocity = 0.0
         self.animator.set_state(new_state)
         self.animator.idle_action = self.machine.idle_action
         self.animator.happy_reason = self.machine.happy_reason
@@ -574,13 +810,14 @@ class PetWindow(QWidget):
         dt = max(0.001, min(0.1, now - self._last_tick))
         self._last_tick = now
         self.animator.advance(dt)
-        self.animator.idle_action = self.machine.idle_action
         self.animator.happy_reason = self.machine.happy_reason
         self._bubble_remaining = max(0.0, self._bubble_remaining - dt)
 
         if self._reminder_active:
             self.machine.register_interaction()
         self.machine.update(dt, self.stats)
+        self.animator.idle_action = self.machine.idle_action
+        self.animator.idle_elapsed = self.machine.state_elapsed
         self.stats.update(
             dt,
             sleeping=self.machine.state == PetState.SLEEP,
@@ -601,6 +838,8 @@ class PetWindow(QWidget):
         x, y = self._exact_x, self._exact_y
 
         if self._reminder_active:
+            self._walk_velocity = 0.0
+            self.animator.walking_to_stop = False
             # 提醒期间跑向屏幕正中央，忽略普通游走和重力。
             target_x = area.center().x() - self.width() / 2
             target_y = area.center().y() - self.height() / 2
@@ -611,35 +850,45 @@ class PetWindow(QWidget):
                 x += dx / distance * step
                 y += dy / distance * step
                 self._direction = 1 if dx >= 0 else -1
+                # 提醒移动比散步快，限制步态帧频。
+                self.animator.advance_walk(self._direction * min(step, 75 * dt), pacing=False)
             else:
                 x, y = target_x, target_y
                 if self.machine.state == PetState.WALK:
                     self.machine.transition(PetState.IDLE)
                     self.machine.idle_action = IdleAction.SIT
             self._set_position(x, y)
+            if (x, y) == (target_x, target_y) and self.reminders.reveal_dialog():
+                self.show_bubble("主人，该喝水休息啦！", 5.0)
+                self._place_reminder_dialog()
+                self.bark(reminder=True)
             return
 
-        if self._landing:
-            self._drop_velocity += 900 * dt
-            y += self._drop_velocity * dt
-            if y >= bottom:
-                y = bottom
-                self._landing = False
-                self._drop_velocity = 0.0
-                self.animator.emit_hearts(2)
-        elif state == PetState.WALK:
-            x += self._direction * 55 * dt
-        elif state == PetState.IDLE and self.machine.idle_action == IdleAction.PACE:
-            x += self._direction * 12 * dt
+        pacing = state == PetState.IDLE and self.machine.idle_action == IdleAction.PACE
+        stopping = state == PetState.IDLE and self.machine.idle_action in (IdleAction.REST, IdleAction.SIT)
+        walking = state == PetState.WALK
+        if walking or pacing or stopping:
+            speed = 55 if walking else 12 if pacing else 0
+            target = self._direction * speed
+            change = max(-300 * dt, min(300 * dt, target - self._walk_velocity))
+            next_velocity = self._walk_velocity + change
+            x += (self._walk_velocity + next_velocity) * dt / 2
+            self._walk_velocity = next_velocity
+        else:
+            self._walk_velocity = 0.0
 
-        # 普通状态保留拖拽后的高度；只有 _landing（提醒结束）才执行重力落地。
         min_x, max_x = area.left(), area.right() - self.width() + 1
         if x <= min_x:
             x = min_x
             self._direction = 1
+            self._walk_velocity = 0.0
         elif x >= max_x:
             x = max_x
             self._direction = -1
+            self._walk_velocity = 0.0
+        if walking or pacing or stopping:
+            self.animator.advance_walk(x - self._exact_x, pacing=pacing)
+        self.animator.walking_to_stop = stopping and abs(self._walk_velocity) > 0.1
         y = max(area.top(), min(y, bottom))
         self._set_position(x, y)
 
@@ -663,6 +912,7 @@ class PetWindow(QWidget):
                 self.setCursor(Qt.CursorShape.ClosedHandCursor)
             if self._was_dragged:
                 target = event.globalPosition().toPoint() - self._drag_offset
+                self.animator.follow_drag(target.x() - self._exact_x)
                 self._set_position(target.x(), target.y())
             event.accept()
             return
@@ -686,6 +936,7 @@ class PetWindow(QWidget):
         if direction:
             if self._stroke_direction and direction != self._stroke_direction:
                 self._stroke_reversals += 1
+                self.animator.continue_stroking()
             self._stroke_direction = direction
         self._stroke_last_pos = QPointF(position)
         if self._stroke_reversals >= 2 and self._stroke_distance >= 70 and now - self._last_pet_time > 1.5:
@@ -700,9 +951,6 @@ class PetWindow(QWidget):
                 self._double_clicked = False
             elif self._was_dragged:
                 self.machine.on_drag_end()
-                # 松手后停留在当前位置，不再强制掉回桌面底部。
-                self._landing = False
-                self._drop_velocity = 0.0
             else:
                 self.pat()
             self._was_dragged = False
@@ -713,7 +961,7 @@ class PetWindow(QWidget):
     def mouseDoubleClickEvent(self, event: QMouseEvent):
         if event.button() == Qt.MouseButton.LeftButton:
             self._double_clicked = True
-            if not self.machine.wake():
+            if not self.wake():
                 self.pat()
             event.accept()
         else:
@@ -730,6 +978,7 @@ class PetWindow(QWidget):
     def leaveEvent(self, event):
         self._cursor_near = False
         self._stroke_last_pos = None
+        self.animator.end_stroking()
         super().leaveEvent(event)
 
     def contextMenuEvent(self, event):
@@ -755,17 +1004,22 @@ class PetWindow(QWidget):
             painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, self._bubble_text)
         painter.end()
 
+    def _stop_sound(self):
+        active = self._active_sound
+        self._active_sound = None
+        self._sound_pending = False
+        if active is not None:
+            self._effects[active[0]].stop()
+
     def closeEvent(self, event):
         self.save_stats()
         self.reminders.shutdown()
-        if self.bark_effect is not None:
-            self.bark_effect.stop()
+        self._stop_sound()
         event.accept()
 
     def quit_app(self):
         self.save_stats()
         self.reminders.shutdown()
-        if self.bark_effect is not None:
-            self.bark_effect.stop()
+        self._stop_sound()
         self.tray.hide()
         QApplication.instance().quit()

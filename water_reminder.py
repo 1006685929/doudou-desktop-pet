@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime
+from dataclasses import dataclass
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Callable
 
 from PySide6.QtCore import QRect, Qt, QTimer, Signal
 from PySide6.QtGui import QCloseEvent, QColor, QFont, QGuiApplication, QPalette
-from PySide6.QtWidgets import QDialog, QLabel, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
 from pet_stats import default_stats_path
 
@@ -17,6 +18,13 @@ from pet_stats import default_stats_path
 REMINDER_START_HOUR = 9
 REMINDER_END_HOUR = 18
 REMINDER_TEXT = "主人，该喝水啦！\n起身活动一下，让眼睛和身体都休息一会儿。"
+
+
+@dataclass(frozen=True)
+class ReminderHours:
+    start: int = REMINDER_START_HOUR
+    end: int = REMINDER_END_HOUR
+    days: tuple[int, ...] = (0, 1, 2, 3, 4, 5, 6)
 
 
 class ReminderSchedule:
@@ -32,13 +40,14 @@ class ReminderSchedule:
         now: datetime,
         previous_check: datetime | None,
         last_acknowledged: str = "",
+        hours: ReminderHours = ReminderHours(),
     ) -> str | None:
         """返回应提醒且尚未确认的整点；跨睡眠或计时不准时也能补提醒。
 
         只补当前小时内的提醒，不在下午启动时一次性追补当天所有整点。
         当前未确认的旧提醒由控制器继续保留，不会被新整点覆盖。
         """
-        if not REMINDER_START_HOUR <= now.hour <= REMINDER_END_HOUR:
+        if now.weekday() not in hours.days or not hours.start <= now.hour <= hours.end:
             return None
         if previous_check is None:
             # 启动后只在整点的第一分钟内提醒，避免任意时间启动都立即弹窗。
@@ -88,13 +97,14 @@ class WaterReminderDialog(QDialog):
 
     confirmed = Signal(str)
     repeat_requested = Signal()
+    snoozed = Signal(int)
 
     def __init__(self, slot: str, parent: QWidget | None = None):
         super().__init__(parent)
         self.slot = slot
         self._confirmed = False
         self.setWindowTitle("豆豆提醒你：喝水和休息")
-        self.setFixedSize(440, 290)
+        self.setFixedSize(440, 330)
         self.setWindowFlags(
             Qt.WindowType.Dialog
             | Qt.WindowType.CustomizeWindowHint
@@ -142,6 +152,12 @@ class WaterReminderDialog(QDialog):
         )
         self.confirm_button.clicked.connect(self.confirm)
         layout.addWidget(self.confirm_button)
+        snooze_row = QHBoxLayout()
+        for minutes in (5, 10):
+            button = QPushButton(f"延后 {minutes} 分钟")
+            button.clicked.connect(lambda checked=False, delay=minutes: self.snoozed.emit(delay))
+            snooze_row.addWidget(button)
+        layout.addLayout(snooze_row)
 
         self.repeat_timer = QTimer(self)
         self.repeat_timer.setInterval(60_000)
@@ -213,6 +229,7 @@ class WaterReminderController(QWidget):
     reminder_started = Signal(str)
     reminder_acknowledged = Signal(str)
     reminder_repeat = Signal()
+    reminder_snoozed = Signal(int)
 
     def __init__(
         self,
@@ -220,6 +237,8 @@ class WaterReminderController(QWidget):
         store: ReminderStore | None = None,
         now_provider: Callable[[], datetime] | None = None,
         dialog_factory: Callable[[str, QWidget | None], WaterReminderDialog] | None = None,
+        hours: ReminderHours = ReminderHours(),
+        defer_dialog: bool = False,
     ):
         super().__init__(parent)
         # 控制器不需要可见窗口，仅借用 QWidget 的生命周期和定时器。
@@ -231,6 +250,9 @@ class WaterReminderController(QWidget):
         self.current_slot: str | None = None
         self.dialog: WaterReminderDialog | None = None
         self.enabled = True
+        self.hours = hours
+        self.defer_dialog = defer_dialog
+        self.snoozed: tuple[str, datetime] | None = None
 
         self.timer = QTimer(self)
         self.timer.setInterval(1000)
@@ -248,6 +270,7 @@ class WaterReminderController(QWidget):
         if self.dialog is not None and self.dialog.isVisible():
             self.dialog.dismiss_without_confirmation()
         self.current_slot = None
+        self.snoozed = None
 
     def check_now(self) -> None:
         if not self.enabled:
@@ -255,9 +278,15 @@ class WaterReminderController(QWidget):
         now = self.now_provider()
         previous = self.previous_check
         self.previous_check = now
-        if self.dialog is not None and self.dialog.isVisible():
+        if self.current_slot is not None:
             return
-        slot = ReminderSchedule.due_slot(now, previous, self.last_acknowledged)
+        if self.snoozed is not None:
+            slot, due = self.snoozed
+            if now >= due:
+                self.snoozed = None
+                self.show_reminder(slot)
+            return
+        slot = ReminderSchedule.due_slot(now, previous, self.last_acknowledged, self.hours)
         if slot is not None:
             self.show_reminder(slot)
 
@@ -267,11 +296,27 @@ class WaterReminderController(QWidget):
             self.dialog.hide()
             self.dialog.deleteLater()
         self.current_slot = slot
-        self.dialog = self.dialog_factory(slot, self.parentWidget())
+        self.dialog = self.dialog_factory(slot, self.parentWidget() or self)
         self.dialog.confirmed.connect(self._on_confirmed)
         self.dialog.repeat_requested.connect(self.reminder_repeat)
-        self.dialog.show_reminder()
+        self.dialog.snoozed.connect(self._on_snoozed)
+        if not self.defer_dialog:
+            self.reveal_dialog()
         self.reminder_started.emit(slot)
+
+    def reveal_dialog(self) -> bool:
+        if self.current_slot is None or self.dialog is None or self.dialog.isVisible():
+            return False
+        self.dialog.show_reminder()
+        return True
+
+    def _on_snoozed(self, minutes: int) -> None:
+        if self.current_slot is None or self.dialog is None:
+            return
+        self.snoozed = (self.current_slot, self.now_provider() + timedelta(minutes=minutes))
+        self.current_slot = None
+        self.dialog.dismiss_without_confirmation()
+        self.reminder_snoozed.emit(minutes)
 
     def _on_confirmed(self, slot: str) -> None:
         self.last_acknowledged = slot

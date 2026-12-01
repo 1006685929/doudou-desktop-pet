@@ -19,10 +19,14 @@ class PetState(str, Enum):
     DRAG = "Drag"  # 交互优先级最高的附加状态
 
 
+HANDSHAKE_SECONDS = 1.8
+
+
 class IdleAction(str, Enum):
     PACE = "踱步"
     SIT = "坐下"
     STRETCH = "伸懒腰"
+    HANDSHAKE = "握手"
     REST = "站立"
 
 
@@ -73,10 +77,11 @@ class PetStateMachine(QObject):
     def register_interaction(self) -> None:
         self.inactivity = 0.0
 
-    def on_pat(self) -> None:
+    def on_pat(self, *, greeting: bool = False) -> None:
         self.register_interaction()
-        self.happy_reason = "pat"
+        self.happy_reason = "greet" if greeting else "pat"
         self.transition(PetState.HAPPY)
+        self.state_elapsed = 0.0
 
     def on_feed(self) -> None:
         self.register_interaction()
@@ -129,6 +134,11 @@ class PetStateMachine(QObject):
                 self.transition(PetState.IDLE)
             return
         if self.state == PetState.SLEEP:
+            return
+
+        if self.state == PetState.IDLE and self.idle_action == IdleAction.HANDSHAKE:
+            if self.state_elapsed >= HANDSHAKE_SECONDS:
+                self.request_idle_action(IdleAction.SIT)
             return
 
         # 保留 60 秒无交互睡眠；不再有 30 秒无聊状态。
