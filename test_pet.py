@@ -593,7 +593,7 @@ class WindowTests(unittest.TestCase):
         self.assertIsNone(dialog.findChild(QLineEdit))
         buttons = {button.text(): button for button in dialog.findChildren(QPushButton)}
         self.assertEqual(set(buttons), {
-            "坐下", "伸懒腰", "散步", "睡觉",
+            "坐下", "伸懒腰", "散步", "捡球", "睡觉",
             "回到右下角", "投喂", "叫一个", "握手 · Lv. 2 解锁", "关闭",
         })
         self.assertFalse(buttons["握手 · Lv. 2 解锁"].isEnabled())
@@ -621,6 +621,42 @@ class WindowTests(unittest.TestCase):
         self.assertTrue(dialog.isVisible())
         buttons["关闭"].click()
         self.assertFalse(dialog.isVisible())
+
+    def test_fetch_button_runs_out_carries_ball_and_returns(self):
+        dialog = self.pet._create_command_dialog()
+        button = next(button for button in dialog.findChildren(QPushButton) if button.text() == "捡球")
+        origin = self.pet._exact_x, self.pet._exact_y
+        dialog.show()
+        button.click()
+        game = self.pet._fetch_game
+        self.assertIsNotNone(game)
+        self.pet._update_movement(0.04)
+        self.assertTrue(self.pet._fetch_ball.isVisible())
+
+        for _ in range(100):
+            self.pet._update_movement(0.04)
+            if game.carrying:
+                break
+        self.assertTrue(game.carrying)
+        self.assertAlmostEqual(self.pet._exact_x, game.target_x)
+        self.assertFalse(self.pet._fetch_ball.isVisible())
+
+        for _ in range(100):
+            self.pet._update_movement(0.04)
+            if self.pet._fetch_game is None:
+                break
+        self.assertIsNone(self.pet._fetch_game)
+        self.assertEqual((self.pet._exact_x, self.pet._exact_y), origin)
+        self.assertEqual(self.pet.machine.idle_action, IdleAction.SIT)
+        self.assertIsNotNone(self.pet._returned_ball_direction)
+        self.assertTrue(dialog.isVisible())
+
+        button.click()
+        self.assertIsNotNone(self.pet._fetch_game)
+        self.pet.execute_command("停下")
+        self.assertIsNone(self.pet._fetch_game)
+        self.assertFalse(self.pet._fetch_ball.isVisible())
+        dialog.close()
 
     def test_level_two_unlocks_handshake_and_plays_a_timed_pose(self):
         yesterday = date.today() - timedelta(days=1)

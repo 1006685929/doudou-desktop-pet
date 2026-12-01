@@ -7,6 +7,7 @@ import random
 import sqlite3
 import sys
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QPoint, QPointF, QRectF, Qt, QTimer, QUrl
@@ -88,6 +89,45 @@ def create_dog_icon() -> QIcon:
     painter.drawRoundedRect(QRectF(26, 36, 12, 9), 4, 4)
     painter.end()
     return QIcon(pixmap)
+
+
+def draw_fetch_ball(painter: QPainter, center: QPointF, radius: float) -> None:
+    painter.setPen(QPen(QColor("#A34832"), radius * 0.13))
+    painter.setBrush(QColor("#F47D59"))
+    painter.drawEllipse(center, radius, radius)
+    painter.setPen(QPen(QColor("#FFD1A9"), radius * 0.16, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+    painter.drawArc(QRectF(center.x() - radius * .62, center.y() - radius * .62,
+                           radius * 1.24, radius * 1.24), 65 * 16, 95 * 16)
+
+
+class FetchBall(QWidget):
+    def __init__(self, parent: QWidget):
+        super().__init__(parent, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint
+                         | Qt.WindowType.WindowTransparentForInput | Qt.WindowType.WindowDoesNotAcceptFocus)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+
+    def show_at(self, x: float, y: float) -> None:
+        self.move(round(x - self.width() / 2), round(y - self.height() / 2))
+        if not self.isVisible():
+            self.show()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        draw_fetch_ball(painter, QPointF(self.width() / 2, self.height() / 2), self.width() * 0.40)
+        painter.end()
+
+
+@dataclass
+class FetchGame:
+    origin_x: float
+    target_x: float
+    ball_x: float
+    ball_y: float
+    direction: int
+    elapsed: float = 0.0
+    carrying: bool = False
 
 
 class StatusDialog(QDialog):
@@ -242,6 +282,9 @@ class PetWindow(QWidget):
         self._bubble_remaining = 0.0
         self._reminder_active = False
         self._reminder_origin: tuple[float, float] | None = None
+        self._fetch_game: FetchGame | None = None
+        self._fetch_ball = FetchBall(self)
+        self._returned_ball_direction: int | None = None
 
         self._press_pos = QPoint()
         self._drag_offset = QPoint()
@@ -515,6 +558,7 @@ class PetWindow(QWidget):
         self.show_bubble("整点喝水提醒已开启" if enabled else "整点喝水提醒已关闭")
 
     def _on_reminder_started(self, slot: str):
+        self._clear_fetch()
         self._reminder_origin = self._exact_x, self._exact_y
         self._reminder_active = True
         self.machine.request_walk()
@@ -613,7 +657,7 @@ class PetWindow(QWidget):
         dialog.setWindowTitle("指挥豆豆")
         layout = QGridLayout(dialog)
 
-        commands = ("坐下", "伸懒腰", "散步", "睡觉", "回到右下角", "投喂", "叫一个", "握手")
+        commands = ("坐下", "伸懒腰", "散步", "捡球", "睡觉", "回到右下角", "投喂", "叫一个", "握手")
         buttons = {}
         self.growth_store.refresh()
 
@@ -674,6 +718,9 @@ class PetWindow(QWidget):
         text = command.strip().replace("豆豆", "").strip(" ，。！!,.~～")
         if not text:
             return False
+        if text in ("捡球", "扔球"):
+            return self.start_fetch()
+        self._clear_fetch()
         if "握手" in text:
             if self.growth_store.growth.level < HANDSHAKE_LEVEL:
                 self.show_bubble(f"握手将在 Lv. {HANDSHAKE_LEVEL} 解锁")
@@ -784,8 +831,84 @@ class PetWindow(QWidget):
     def save_stats(self):
         self.store.save(self.stats)
 
+    # ---------- 捡球 ----------
+    def start_fetch(self) -> bool:
+        if self._reminder_active or self.machine.state in (PetState.SLEEP, PetState.DRAG):
+            self.show_bubble("豆豆现在玩不了球")
+            return False
+        if self._fetch_game is not None:
+            return False
+
+        area = self.current_screen_area()
+        origin = self._exact_x
+        left_space = origin - area.left()
+        right_edge = area.right() - self.width() + 1
+        right_space = right_edge - origin
+        direction = 1 if right_space >= left_space else -1
+        distance = min(max(left_space, right_space), self.width() * .9)
+        if distance < 24:
+            self.show_bubble("这里有点挤，换个位置玩球吧")
+            return False
+        target = origin + direction * distance
+        radius = self.width() * .042
+        ball_x = target + (0.5 + direction * .30) * self.width()
+        ball_y = min(area.bottom() - radius, self._exact_y + self.height() * .86)
+
+        self._returned_ball_direction = None
+        self._fetch_game = FetchGame(origin, target, ball_x, ball_y, direction)
+        ball_size = max(12, round(radius * 2.5))
+        self._fetch_ball.setFixedSize(ball_size, ball_size)
+        self._fetch_ball.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, self.top_action.isChecked())
+        self._walk_velocity = 0.0
+        self.animator.walking_to_stop = False
+        self.machine.request_walk()
+        self._direction = direction
+        self.animator.walk_direction = direction
+        self.show_bubble("豆豆，捡球！", 0.8)
+        return True
+
+    def _clear_fetch(self):
+        self._fetch_game = None
+        self._returned_ball_direction = None
+        self._fetch_ball.hide()
+
+    def _update_fetch(self, game: FetchGame, dt: float):
+        game.elapsed += dt
+        throw_duration = 0.45
+        if not game.carrying:
+            progress = min(1.0, game.elapsed / throw_duration)
+            start_x = game.origin_x + self.width() / 2
+            arc = math.sin(math.pi * progress) * min(48, self.height() * .22)
+            self._fetch_ball.show_at(start_x + (game.ball_x - start_x) * progress, game.ball_y - arc)
+
+        goal = game.origin_x if game.carrying else game.target_x
+        dx = goal - self._exact_x
+        speed = max(125.0, self.width() * .85)
+        motion = math.copysign(min(abs(dx), speed * dt), dx)
+        self._set_position(self._exact_x + motion, self._exact_y)
+        animated_step = math.copysign(min(abs(motion), 105 * dt), motion)
+        self.animator.advance_walk(animated_step, pacing=False)
+        if abs(dx) > speed * dt:
+            return
+        if not game.carrying:
+            if game.elapsed < throw_duration:
+                return
+            game.carrying = True
+            self._fetch_ball.hide()
+            return
+
+        self._fetch_game = None
+        self._returned_ball_direction = game.direction
+        self.machine.request_idle_action(IdleAction.SIT)
+        self.animator.emit_hearts(3)
+        self.show_bubble("叼回来啦！再扔一次？")
+
     # ---------- 状态、运动与自动保存 ----------
     def _on_state_changed(self, old_state: PetState, new_state: PetState):
+        if new_state != PetState.WALK and self._fetch_game is not None:
+            self._clear_fetch()
+        elif new_state != PetState.IDLE:
+            self._returned_ball_direction = None
         if new_state == PetState.SLEEP:
             self.play_sound(SLEEP_SOUND)
         elif old_state == PetState.SLEEP and self._active_sound == (SLEEP_SOUND, False):
@@ -815,7 +938,10 @@ class PetWindow(QWidget):
 
         if self._reminder_active:
             self.machine.register_interaction()
-        self.machine.update(dt, self.stats)
+        if self._fetch_game is not None:
+            self.machine.register_interaction()
+        else:
+            self.machine.update(dt, self.stats)
         self.animator.idle_action = self.machine.idle_action
         self.animator.idle_elapsed = self.machine.state_elapsed
         self.stats.update(
@@ -862,6 +988,10 @@ class PetWindow(QWidget):
                 self.show_bubble("主人，该喝水休息啦！", 5.0)
                 self._place_reminder_dialog()
                 self.bark(reminder=True)
+            return
+
+        if self._fetch_game is not None:
+            self._update_fetch(self._fetch_game, dt)
             return
 
         pacing = state == PetState.IDLE and self.machine.idle_action == IdleAction.PACE
@@ -993,6 +1123,11 @@ class PetWindow(QWidget):
         scale = self.width() / WINDOW_SIZE
         painter.scale(scale, scale)
         self.animator.paint(painter, self._cursor_near, self._direction)
+        if self._fetch_game is not None and self._fetch_game.carrying:
+            draw_fetch_ball(painter, QPointF(120 + self.animator.walk_direction * 69, 107), 10)
+        elif (self._returned_ball_direction is not None and self.machine.state == PetState.IDLE
+              and self.machine.idle_action == IdleAction.SIT):
+            draw_fetch_ball(painter, QPointF(120 + self._returned_ball_direction * 82, 205), 10)
         if self._bubble_remaining > 0 and self._bubble_text:
             painter.setFont(QFont("Microsoft YaHei UI", 10, QFont.Weight.DemiBold))
             width = min(226, painter.fontMetrics().horizontalAdvance(self._bubble_text) + 26)
@@ -1012,12 +1147,14 @@ class PetWindow(QWidget):
             self._effects[active[0]].stop()
 
     def closeEvent(self, event):
+        self._clear_fetch()
         self.save_stats()
         self.reminders.shutdown()
         self._stop_sound()
         event.accept()
 
     def quit_app(self):
+        self._clear_fetch()
         self.save_stats()
         self.reminders.shutdown()
         self._stop_sound()
