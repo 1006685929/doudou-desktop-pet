@@ -594,7 +594,7 @@ class WindowTests(unittest.TestCase):
         buttons = {button.text(): button for button in dialog.findChildren(QPushButton)}
         self.assertEqual(set(buttons), {
             "坐下", "伸懒腰", "散步", "捡球", "睡觉",
-            "回到右下角", "投喂", "叫一个", "握手 · Lv. 2 解锁", "关闭",
+            "回到右下角", "投喂", "叫一个", "握手 · Lv. 2 解锁", "摇尾巴", "关闭",
         })
         self.assertFalse(buttons["握手 · Lv. 2 解锁"].isEnabled())
         self.assertFalse(self.pet.execute_command("握手"))

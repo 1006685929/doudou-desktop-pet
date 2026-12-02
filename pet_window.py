@@ -657,7 +657,7 @@ class PetWindow(QWidget):
         dialog.setWindowTitle("指挥豆豆")
         layout = QGridLayout(dialog)
 
-        commands = ("坐下", "伸懒腰", "散步", "捡球", "睡觉", "回到右下角", "投喂", "叫一个", "握手")
+        commands = ("坐下", "伸懒腰", "散步", "捡球", "睡觉", "回到右下角", "投喂", "叫一个", "握手", "摇尾巴")
         buttons = {}
         self.growth_store.refresh()
 
@@ -733,6 +733,13 @@ class PetWindow(QWidget):
         elif text in ("站起来", "站立", "起来"):
             self.machine.request_idle_action(IdleAction.REST)
             self.show_bubble("主人，我站起来啦！")
+        elif text == "摇尾巴":
+            if self.machine.state != PetState.IDLE or self.machine.idle_action not in (IdleAction.REST, IdleAction.SIT):
+                self.machine.request_idle_action(IdleAction.REST)
+            else:
+                self.machine.register_interaction()
+            self.animator.start_tail_wag()
+            self.show_bubble("尾巴摇起来啦！")
         elif "伸懒腰" in text:
             self.machine.request_idle_action(IdleAction.STRETCH)
             self.show_bubble("主人，看我伸个懒腰！")

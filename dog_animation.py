@@ -15,6 +15,8 @@ from pet_state_machine import HANDSHAKE_SECONDS, IdleAction, PetState
 class DogAnimator:
     TRANSITION_SECONDS = 0.28
     BLINK_SECONDS = 0.20
+    WAG_FRAMES = (0, 1, 0, 2)
+    WAG_FRAME_SECONDS = 0.13
     STROKE_HOLD_SECONDS = 0.48
     WALK_PIXELS_PER_FRAME = 5.5
     PACE_PIXELS_PER_FRAME = 3.2
@@ -66,6 +68,7 @@ class DogAnimator:
         self.hearts: list[dict[str, float]] = []
         self.random = random.Random()
         self._blink_delay = self.random.uniform(3.0, 7.0)
+        self._wag_elapsed = 0.0
         asset_dir = Path(__file__).resolve().parent / "assets"
         self.sprites = [
             QPixmap(str(asset_dir / f"doudou_pose_{index}.png"))
@@ -81,6 +84,10 @@ class DogAnimator:
                     self.walk_frames.append(walk_sheet.copy(x, y, 440, 440))
         self.action_sheet = QPixmap(str(asset_dir / "doudou_action_sequences.png"))
         self.command_sheet = QPixmap(str(asset_dir / "doudou_command_sequences.png"))
+        self.wag_sheets = (
+            QPixmap(str(asset_dir / "doudou_tail_wag.png")),
+            QPixmap(str(asset_dir / "doudou_tail_wag_sit.png")),
+        )
         self.blink_sheet = QPixmap(str(asset_dir / "doudou_blink_cycle.png"))
 
     @property
@@ -121,6 +128,8 @@ class DogAnimator:
         self.transition_elapsed += dt
         if self._can_blink():
             self._blink_delay -= dt
+            wag_period = len(self.WAG_FRAMES) * self.WAG_FRAME_SECONDS
+            self._wag_elapsed = (self._wag_elapsed + dt) % wag_period
         elif self._blink_delay <= 0:
             self._blink_delay = self.random.uniform(3.0, 7.0)
         if self._blink_delay <= -self.BLINK_SECONDS:
@@ -147,6 +156,10 @@ class DogAnimator:
     def follow_drag(self, dx: float) -> None:
         if dx:
             self._drag_impulse = max(-12.0, min(12.0, dx * 0.45))
+
+    def start_tail_wag(self) -> None:
+        self.command_clip = None
+        self._wag_elapsed = 0.0
 
     def start_command_action(self, action: str) -> None:
         self.command_clip = (action, self.time)
@@ -209,7 +222,8 @@ class DogAnimator:
         self._draw_effects(painter)
 
     def _draw_pose(self, painter: QPainter, mouse_near: bool, direction: int) -> None:
-        if self._draw_command_action(painter) or self._draw_pet_reaction(painter) or self._draw_idle_blink(painter):
+        if (self._draw_command_action(painter) or self._draw_pet_reaction(painter)
+                or self._draw_tail_wag(painter) or self._draw_idle_blink(painter)):
             return
         if not self.walking_to_stop and self._draw_action_sequence(painter):
             return
@@ -254,17 +268,66 @@ class DogAnimator:
         elapsed = self.time - self.pet_reaction_started
         glance = 2.5 * math.sin(math.pi * min(1.0, elapsed / 0.33))
         lift = glance * (1 - self.pet_lids / 2)
-        self._draw_eye_frame(painter, row=self.pet_pose_row, frame=round(self.pet_lids), lift=lift)
+        eyelid_frame = round(self.pet_lids)
+        if not self._draw_wag_frame(
+            painter, sitting=bool(self.pet_pose_row), elapsed=self.time,
+            eyelid_frame=eyelid_frame, lift=lift,
+        ):
+            self._draw_eye_frame(painter, row=self.pet_pose_row, frame=eyelid_frame, lift=lift)
         return True
+
+    def _draw_tail_wag(self, painter: QPainter) -> bool:
+        if not self._can_blink():
+            return False
+        return self._draw_wag_frame(
+            painter, sitting=self.idle_action == IdleAction.SIT,
+            elapsed=self._wag_elapsed, eyelid_frame=self._blink_frame(),
+        )
+
+    def _draw_wag_frame(
+        self, painter: QPainter, *, sitting: bool, elapsed: float, eyelid_frame: int,
+        lift: float = 0.0,
+    ) -> bool:
+        sheet = self.wag_sheets[int(sitting)]
+        if sheet.isNull():
+            return False
+        step = int(elapsed / self.WAG_FRAME_SECONDS) % len(self.WAG_FRAMES)
+        frame = self.WAG_FRAMES[step]
+        width = sheet.width() // 3
+        floor = sheet.height() * (389 if sitting else 410) / 450
+        scale = 216 / width
+        source = QRectF(frame * width, 0, width, sheet.height())
+        target = QRectF(12, 211 - floor * scale - lift, 216, sheet.height() * scale)
+        painter.drawPixmap(target, sheet, source)
+        if eyelid_frame and not self.blink_sheet.isNull():
+            self._draw_wag_eyelids(painter, target, scale, sitting, eyelid_frame)
+        return True
+
+    def _draw_wag_eyelids(
+        self, painter: QPainter, sprite: QRectF, scale: float, sitting: bool, frame: int,
+    ) -> None:
+        # The eye patches use the blink sheet's fur and eyelids, registered to the wag sheet.
+        for blink_x, wag_x, wag_y in ((178, 158, 114), (286, 250, 110)):
+            source = QRectF(512 * frame + blink_x, 512 * int(sitting) + 129, 70, 73)
+            target = QRectF(sprite.x() + wag_x * scale, sprite.y() + wag_y * scale,
+                            61 * scale, 64 * scale)
+            mask = QPainterPath()
+            mask.addEllipse(target)
+            painter.save()
+            painter.setClipPath(mask, Qt.ClipOperation.IntersectClip)
+            painter.drawPixmap(target, self.blink_sheet, source)
+            painter.restore()
+
+    def _blink_frame(self) -> int:
+        elapsed = -self._blink_delay
+        if 0 <= elapsed < self.BLINK_SECONDS:
+            return 2 if 0.06 <= elapsed < 0.14 else 1
+        return 0
 
     def _draw_idle_blink(self, painter: QPainter) -> bool:
         if self.blink_sheet.isNull() or not self._can_blink():
             return False
-        elapsed = -self._blink_delay
-        frame = 0
-        if 0 <= elapsed < self.BLINK_SECONDS:
-            frame = 2 if 0.06 <= elapsed < 0.14 else 1
-        self._draw_eye_frame(painter, row=int(self.idle_action == IdleAction.SIT), frame=frame)
+        self._draw_eye_frame(painter, row=int(self.idle_action == IdleAction.SIT), frame=self._blink_frame())
         return True
 
     def _draw_eye_frame(self, painter: QPainter, *, row: int, frame: int, lift: float = 0.0) -> None:
@@ -297,7 +360,12 @@ class DogAnimator:
         source = QRectF(x + left - 4, y + top - 4, right - left + 8, bottom - top + 8)
         width, height = source.width() * 0.60, source.height() * 0.60
         target = QRectF(120 - width / 2, 213 - height, width, height)
+        painter.save()
+        if action == "bark":
+            painter.translate(2 * target.center().x(), 0)
+            painter.scale(-1, 1)
         painter.drawPixmap(target, self.command_sheet, source)
+        painter.restore()
         return True
 
     def _draw_action_sequence(self, painter: QPainter) -> bool:
@@ -396,7 +464,8 @@ class DogAnimator:
             return
         painter.save()
         facing = self.walk_direction if walking else direction
-        if facing < 0 and (walking or state == PetState.DRAG):
+        greeting = state == PetState.HAPPY and self.happy_reason == "greet"
+        if greeting or (facing < 0 and (walking or state == PetState.DRAG)):
             painter.translate(240, 0)
             painter.scale(-1, 1)
         painter.drawPixmap(target, sprite, QRectF(sprite.rect()))
