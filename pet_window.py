@@ -47,7 +47,7 @@ from PySide6.QtWidgets import (
 
 from dog_animation import DogAnimator
 from pet_growth import HANDSHAKE_LEVEL, GrowthStore, XP_PER_LEVEL
-from pet_settings import MAX_PET_SIZE, MIN_PET_SIZE, SOUND_MODES, PetSettingsStore
+from pet_settings import DEFAULT_SKIN, PET_SKINS, MAX_PET_SIZE, MIN_PET_SIZE, SOUND_MODES, PetSettingsStore
 from pet_state_machine import IdleAction, PetState, PetStateMachine
 from pet_stats import PetStats, StatsStore
 from water_reminder import ReminderHours, ReminderStore, WaterReminderController
@@ -69,7 +69,11 @@ def resource_path(relative: str) -> Path:
     return base / relative
 
 
-def create_dog_icon() -> QIcon:
+def create_dog_icon(skin: str = DEFAULT_SKIN) -> QIcon:
+    if skin == "bulldog":
+        icon = QIcon(str(resource_path("assets/bulldog/icon.png")))
+        if not icon.isNull():
+            return icon
     pixmap = QPixmap(64, 64)
     pixmap.fill(Qt.GlobalColor.transparent)
     painter = QPainter(pixmap)
@@ -260,14 +264,14 @@ class PetWindow(QWidget):
         self._stroke_affection = 0.0
         self._stroke_feedback_until = 0.0
         self.machine = PetStateMachine(sleep_after=sleep_after)
-        self.animator = DogAnimator(self.machine.state)
+        self.animator = DogAnimator(self.machine.state, self.settings_store.load_skin())
         self.sound_mode = self.settings_store.load_sound_mode()
         self._effects: dict[str, QSoundEffect] = {}
         self._active_sound: tuple[str, bool] | None = None
         self._sound_pending = False
 
         self.setWindowTitle(APP_NAME)
-        self.setWindowIcon(create_dog_icon())
+        self.setWindowIcon(create_dog_icon(self.animator.skin))
         pet_size = self.settings_store.load_pet_size()
         self.setFixedSize(pet_size, pet_size)
         self.setWindowFlags(
@@ -361,6 +365,16 @@ class PetWindow(QWidget):
         custom_size_action = QAction("自定义大小…", self)
         custom_size_action.triggered.connect(self.choose_custom_size)
         size_menu.addAction(custom_size_action)
+        skin_menu = QMenu("皮肤", menu)
+        self.skin_actions = QActionGroup(skin_menu)
+        self.skin_actions.setExclusive(True)
+        for skin, label in PET_SKINS.items():
+            action = skin_menu.addAction(label)
+            action.setCheckable(True)
+            action.setData(skin)
+            action.setChecked(self.animator.skin == skin)
+            self.skin_actions.addAction(action)
+            action.triggered.connect(lambda checked=False, value=skin: self.set_skin(value))
         sounds_menu = QMenu("声音", menu)
         self.sound_actions = QActionGroup(sounds_menu)
         self.sound_actions.setExclusive(True)
@@ -389,6 +403,7 @@ class PetWindow(QWidget):
         menu.addAction(status_action)
         menu.addAction(home_action)
         menu.addMenu(size_menu)
+        menu.addMenu(skin_menu)
         menu.addSeparator()
         menu.addMenu(sounds_menu)
         menu.addAction(self.reminder_action)
@@ -400,7 +415,7 @@ class PetWindow(QWidget):
         return menu
 
     def _build_tray(self) -> QSystemTrayIcon:
-        tray = QSystemTrayIcon(create_dog_icon(), self)
+        tray = QSystemTrayIcon(self.windowIcon(), self)
         tray.setToolTip("豆豆｜双击摸头，右键投喂或查看状态")
         tray.setContextMenu(self.menu)
         tray.activated.connect(self._tray_activated)
@@ -427,6 +442,24 @@ class PetWindow(QWidget):
     def current_screen_area(self):
         screen = QGuiApplication.screenAt(self.frameGeometry().center()) or QGuiApplication.primaryScreen()
         return screen.availableGeometry() if screen else self.geometry()
+
+    def set_skin(self, skin: str) -> None:
+        if not self.animator.set_skin(skin):
+            for action in self.skin_actions.actions():
+                action.setChecked(action.data() == self.animator.skin)
+            self.show_bubble("暂时无法加载这款皮肤")
+            return
+
+        icon = create_dog_icon(self.animator.skin)
+        self.setWindowIcon(icon)
+        QApplication.instance().setWindowIcon(icon)
+        self.tray.setIcon(icon)
+        for action in self.skin_actions.actions():
+            action.setChecked(action.data() == self.animator.skin)
+        if not self.settings_store.save_skin(skin):
+            self.show_bubble("皮肤已切换，暂时无法保存设置")
+        self._last_idle_frame = None
+        self.update()
 
     def set_always_on_top(self, enabled: bool):
         position = self.pos()

@@ -344,6 +344,7 @@ class WindowTests(unittest.TestCase):
         store = StatsStore(root / "stats.json")
         reminders = ReminderStore(root / "reminders.json")
         settings = PetSettingsStore(root / "settings.json")
+        settings.save_skin("original")
         self.pet = PetWindow(store, sleep_after=60, reminder_store=reminders, settings_store=settings)
         self.pet.timer.stop()
         self.pet.reminders.timer.stop()
@@ -713,6 +714,48 @@ class WindowTests(unittest.TestCase):
         self.pet.reminders.dialog.confirm()
         self.assertFalse(self.pet._reminder_active)
         self.assertEqual((self.pet.x(), self.pet.y()), origin)
+
+    def test_skin_menu_preserves_state_and_persists_selection(self):
+        self.pet.machine.request_sleep()
+        self.pet.stats.affection = 63
+        position = self.pet.pos()
+        actions = {action.data(): action for action in self.pet.skin_actions.actions()}
+        actions["bulldog"].trigger()
+        self.assertEqual(self.pet.animator.skin, "bulldog")
+        self.assertEqual(self.pet.settings_store.load_skin(), "bulldog")
+        self.assertEqual(self.pet.machine.state, PetState.SLEEP)
+        self.assertEqual(self.pet.stats.affection, 63)
+        self.assertEqual(self.pet.pos(), position)
+        self.assertTrue(actions["bulldog"].isChecked())
+
+        actions["original"].trigger()
+        self.assertEqual(self.pet.settings_store.load_skin(), "original")
+        self.assertTrue(actions["original"].isChecked())
+
+    def test_bulldog_has_all_action_art_and_faces_left_by_default(self):
+        self.pet.set_skin("bulldog")
+        animator = self.pet.animator
+        self.assertEqual(animator.skin, "bulldog")
+        self.assertTrue(all(not frame.isNull() for frame in animator.sprites + animator.walk_frames))
+        for sheet in (animator.action_sheet, animator.command_sheet, *animator.wag_sheets):
+            self.assertFalse(sheet.isNull())
+
+        painter = Mock()
+        self.pet.greet()
+        animator._draw_dog(painter, PetState.HAPPY, False, 1)
+        painter.scale.assert_not_called()
+
+        self.pet.execute_command("叫一个")
+        self.assertTrue(animator._draw_command_action(painter))
+        painter.scale.assert_not_called()
+
+        animator.walk_direction = 1
+        animator._draw_dog(painter, PetState.WALK, False, 1)
+        painter.scale.assert_called_once_with(-1, 1)
+        painter.reset_mock()
+        animator.walk_direction = -1
+        animator._draw_dog(painter, PetState.WALK, False, -1)
+        painter.scale.assert_not_called()
 
     def test_all_states_and_idle_actions_render(self):
         for state in PetState:

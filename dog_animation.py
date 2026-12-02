@@ -47,7 +47,7 @@ class DogAnimator:
         "wake": (2, SETTLE_SECONDS, 0.23, (0, 1, 1, 2)),
     }
 
-    def __init__(self, initial_state: PetState):
+    def __init__(self, initial_state: PetState, skin: str = "original"):
         self.time = 0.0
         self.walk_phase = 0.0
         self.walk_direction = 1
@@ -77,7 +77,19 @@ class DogAnimator:
         self._wag_elapsed = 0.0
         self._idle_gesture_delay = self.random.uniform(18.0, 32.0)
         self._idle_yawning = False
+        self.skin = ""
+        if not self.set_skin(skin):
+            self.set_skin("original")
+
+    def set_skin(self, skin: str) -> bool:
+        if skin == self.skin:
+            return True
         asset_dir = Path(__file__).resolve().parent / "assets"
+        if skin == "bulldog":
+            return self._load_bulldog(asset_dir / "bulldog")
+        if skin != "original":
+            return False
+
         self.sprites = [
             QPixmap(str(asset_dir / f"doudou_pose_{index}.png"))
             for index in range(9)
@@ -97,6 +109,36 @@ class DogAnimator:
             QPixmap(str(asset_dir / "doudou_tail_wag_sit.png")),
         )
         self.blink_sheet = QPixmap(str(asset_dir / "doudou_blink_cycle.png"))
+        self.skin = skin
+        return True
+
+    @staticmethod
+    def _atlas_cell(atlas: QPixmap, columns: int, rows: int, column: int, row: int) -> QRectF:
+        width = atlas.width() // columns
+        height = atlas.height() // rows
+        return QRectF(column * width, row * height, width, height)
+
+    def _load_bulldog(self, asset_dir: Path) -> bool:
+        poses, walk, actions, commands, idle = (
+            QPixmap(str(asset_dir / f"{name}.png"))
+            for name in ("poses", "walk", "actions", "commands", "idle")
+        )
+        if any(sheet.isNull() for sheet in (poses, walk, actions, commands, idle)):
+            return False
+        self.sprites = [
+            poses.copy(self._atlas_cell(poses, 3, 3, column, row).toRect())
+            for row in range(3) for column in range(3)
+        ]
+        self.walk_frames = [
+            walk.copy(self._atlas_cell(walk, 4, 2, column, row).toRect())
+            for row in range(2) for column in range(4)
+        ]
+        self.action_sheet = actions
+        self.command_sheet = commands
+        self.wag_sheets = (idle, idle)
+        self.blink_sheet = idle
+        self.skin = "bulldog"
+        return True
 
     @property
     def idle_action(self) -> IdleAction:
@@ -376,6 +418,11 @@ class DogAnimator:
         if sheet.isNull():
             return False
         frame = self._wag_frame_index(elapsed)
+        if self.skin == "bulldog":
+            source = self._atlas_cell(sheet, 9, 2, 3 * eyelid_frame + frame, int(sitting))
+            target = QRectF(0, -lift, 240, 240)
+            painter.drawPixmap(target, sheet, source)
+            return True
         width = sheet.width() // 3
         floor = sheet.height() * (389 if sitting else 410) / 450
         scale = 216 / width
@@ -437,12 +484,16 @@ class DogAnimator:
             return False
         # 开心状态结束前定格在动作的收势图，避免跳回通用跳跃姿势。
         frame = frames[min(index, len(frames) - 1)]
-        self._draw_command_frame(painter, row=row, frame=frame, mirror=action == "bark")
+        self._draw_command_frame(painter, row=row, frame=frame, mirror=action == "bark" and self.skin == "original")
         return True
 
     def _draw_command_frame(
         self, painter: QPainter, *, row: int, frame: int, mirror: bool = False, scale: float = 0.60,
     ) -> None:
+        if self.skin == "bulldog":
+            source = self._atlas_cell(self.command_sheet, 3, 3, frame, row)
+            painter.drawPixmap(QRectF(0, 0, 240, 240), self.command_sheet, source)
+            return
         left, top, right, bottom = self.COMMAND_BOUNDS[row][frame]
         x = frame * self.command_sheet.width() // 3
         y = row * self.command_sheet.height() // 3
@@ -487,6 +538,14 @@ class DogAnimator:
         else:
             return False
 
+        if self.skin == "bulldog":
+            source = self._atlas_cell(self.action_sheet, 4, 4, frame, row)
+            target = QRectF(0, 0, 240, 240)
+            if self.state == PetState.SLEEP and elapsed >= self.SETTLE_SECONDS:
+                breath = 1 - math.cos((elapsed - self.SETTLE_SECONDS) * 2.5)
+                target.adjust(-0.3 * breath, -1.4 * breath, 0.3 * breath, 0)
+            painter.drawPixmap(target, self.action_sheet, source)
+            return True
         left, top, right, bottom = self.ACTION_BOUNDS[row][frame]
         cell_x = frame * self.action_sheet.width() // 4
         cell_y = row * self.action_sheet.height() // 4
@@ -528,11 +587,12 @@ class DogAnimator:
             pose = 1
 
         sprite = self.sprites[pose]
-        target = QRectF(13, 13, 214, 214)
+        target = QRectF(0, 0, 240, 240) if self.skin == "bulldog" else QRectF(13, 13, 214, 214)
         if walking and self.walk_frames:
             frame = int(self.walk_phase) % len(self.walk_frames)
             sprite = self.walk_frames[frame]
-            target = QRectF(2, 8, 236, 236)
+            if self.skin == "original":
+                target = QRectF(2, 8, 236, 236)
         elif state == PetState.HAPPY:
             elapsed = self.transition_elapsed
             hop = min(1.0, elapsed / 0.65)
@@ -553,7 +613,10 @@ class DogAnimator:
         painter.save()
         facing = self.walk_direction if walking else direction
         greeting = state == PetState.HAPPY and self.happy_reason == "greet"
-        if greeting or (facing < 0 and (walking or state == PetState.DRAG)):
+        mirrored = greeting or (facing < 0 and (walking or state == PetState.DRAG))
+        if self.skin == "bulldog":
+            mirrored = facing > 0 and (walking or state == PetState.DRAG)
+        if mirrored:
             painter.translate(240, 0)
             painter.scale(-1, 1)
         painter.drawPixmap(target, sprite, QRectF(sprite.rect()))

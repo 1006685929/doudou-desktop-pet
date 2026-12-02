@@ -13,6 +13,8 @@ from water_reminder import ReminderHours
 MIN_PET_SIZE = 120
 MAX_PET_SIZE = 480
 DEFAULT_PET_SIZE = 240
+DEFAULT_SKIN = "bulldog"
+PET_SKINS = {"original": "原版豆豆", "bulldog": "蓝灰法斗"}
 SOUND_MODES = {"all": "全部开启", "reminder": "仅提醒", "mute": "静音"}
 
 
@@ -81,3 +83,10 @@ class PetSettingsStore:
 
     def save_sound_mode(self, mode: str) -> bool:
         return mode in SOUND_MODES and self._save_value("sound_mode", mode)
+
+    def load_skin(self) -> str:
+        value = self._load().get("skin")
+        return value if isinstance(value, str) and value in PET_SKINS else DEFAULT_SKIN
+
+    def save_skin(self, skin: str) -> bool:
+        return skin in PET_SKINS and self._save_value("skin", skin)

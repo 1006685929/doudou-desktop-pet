@@ -71,6 +71,10 @@
 
 - 呼噜，alexdecastro 的 “Snoring dog”，CC0。[录音来源](https://freesound.org/people/alexdecastro/sounds/709430/)
 
+## 皮肤
+
+右键豆豆或托盘图标，打开「皮肤」，可在「蓝灰法斗」和「原版豆豆」之间切换。蓝灰法斗是默认皮肤。选择会保存，切换时保留宠物数值、等级和位置。
+
 ## 项目结构
 
 ```text
