@@ -238,6 +238,12 @@ class StatusDialog(QDialog):
 class PetWindow(QWidget):
     ACTIVE_TICK_MS = 40
     SLEEP_TICK_MS = 80
+    FETCH_CROUCH_SECONDS = 0.24
+    FETCH_DROP_SECONDS = 0.28
+    FETCH_BOUNCE_SECONDS = 0.22
+    INVITE_AFTER_SECONDS = 24.0
+    INVITE_ROLL_SECONDS = 0.60
+    INVITE_WAIT_SECONDS = 7.0
 
     def __init__(
         self,
@@ -289,6 +295,10 @@ class PetWindow(QWidget):
         self._fetch_game: FetchGame | None = None
         self._fetch_ball = FetchBall(self)
         self._returned_ball_direction: int | None = None
+        self._returned_ball_started = 0.0
+        self._ball_invitation: tuple[int, float] | None = None
+        self._next_invitation = 0.0
+        self._ball_hovered = False
 
         self._press_pos = QPoint()
         self._drag_offset = QPoint()
@@ -778,19 +788,22 @@ class PetWindow(QWidget):
         return True
 
     # ---------- 数值行为 ----------
-    def pat(self, continuous: bool = False, *, nuzzle: bool = True) -> bool:
+    def pat(
+        self, continuous: bool = False, *, nuzzle: bool = True, position: QPointF | None = None,
+    ) -> bool:
         if self.machine.state == PetState.SLEEP:
             self.show_bubble("Zzz… 双击叫醒我")
             return False
         self.machine.on_pat(greeting=not nuzzle)
         if nuzzle:
-            self.animator.start_pet_reaction(continuous=continuous)
+            lean = -1.0 if position is not None and position.x() < self.width() / 2 else 1.0
+            self.animator.start_pet_reaction(continuous=continuous, lean=lean)
         before = self.stats.affection
         self.stats.adjust(
             affection=1.0 if continuous else 0.4,
             mood=4.0 if continuous else 2.0,
         )
-        self.animator.emit_hearts(6 if continuous else 3)
+        self.animator.emit_hearts(6 if continuous else 3, beside_face=nuzzle)
         gained = self.stats.affection - before
         if continuous:
             now = time.monotonic()
@@ -873,6 +886,8 @@ class PetWindow(QWidget):
         ball_y = min(area.bottom() - radius, self._exact_y + self.height() * .86)
 
         self._returned_ball_direction = None
+        self._ball_invitation = None
+        self._set_ball_hovered(False)
         self._fetch_game = FetchGame(origin, target, ball_x, ball_y, direction)
         ball_size = max(12, round(radius * 2.5))
         self._fetch_ball.setFixedSize(ball_size, ball_size)
@@ -888,6 +903,8 @@ class PetWindow(QWidget):
     def _clear_fetch(self):
         self._fetch_game = None
         self._returned_ball_direction = None
+        self._ball_invitation = None
+        self._set_ball_hovered(False)
         self._fetch_ball.hide()
 
     def _update_fetch(self, game: FetchGame, dt: float):
@@ -899,6 +916,8 @@ class PetWindow(QWidget):
             arc = math.sin(math.pi * progress) * min(48, self.height() * .22)
             self._fetch_ball.show_at(start_x + (game.ball_x - start_x) * progress, game.ball_y - arc)
 
+        if game.elapsed < self.FETCH_CROUCH_SECONDS:
+            return
         goal = game.origin_x if game.carrying else game.target_x
         dx = goal - self._exact_x
         speed = max(125.0, self.width() * .85)
@@ -916,10 +935,51 @@ class PetWindow(QWidget):
             return
 
         self._fetch_game = None
-        self._returned_ball_direction = game.direction
+        self._returned_ball_direction = -game.direction
+        self._returned_ball_started = self.animator.time
         self.machine.request_idle_action(IdleAction.SIT)
         self.animator.emit_hearts(3)
-        self.show_bubble("叼回来啦！再扔一次？")
+        self.animator.start_tail_wag()
+        self.show_bubble("叼回来啦！点球再扔一次")
+
+    def _update_ball_invitation(self, quiet_pose: bool) -> None:
+        seated = self.machine.state == PetState.IDLE and self.machine.idle_action == IdleAction.SIT
+        offer_duration = self.INVITE_WAIT_SECONDS + 2 * self.INVITE_ROLL_SECONDS
+        if self._ball_invitation is not None:
+            _, started = self._ball_invitation
+            elapsed = self.animator.time - started
+            if not seated or self._reminder_active or elapsed >= offer_duration:
+                self._ball_invitation = None
+                self._set_ball_hovered(False)
+            elif elapsed >= offer_duration - self.INVITE_ROLL_SECONDS:
+                self._set_ball_hovered(False)
+            return
+
+        if (not seated or not quiet_pose or self._fetch_game is not None or self._reminder_active
+                or self._returned_ball_direction is not None or self._cursor_near or self._bubble_remaining > 0
+                or self.machine.inactivity < self.INVITE_AFTER_SECONDS or self.animator.time < self._next_invitation
+                or self.machine.inactivity + offer_duration >= self.machine.sleep_after
+                or self.machine.state_elapsed + offer_duration >= self.machine.idle_duration):
+            return
+
+        area = self.current_screen_area()
+        left_space = self._exact_x - area.left()
+        right_space = area.right() + 1 - self.width() - self._exact_x
+        if max(left_space, right_space) < 24:
+            return
+        direction = 1 if right_space >= left_space else -1
+        self._ball_invitation = direction, self.animator.time
+        self._next_invitation = self.animator.time + random.uniform(75.0, 105.0)
+
+    def _invitation_roll(self) -> tuple[float, bool]:
+        _, started = self._ball_invitation
+        elapsed = self.animator.time - started
+        if elapsed < self.INVITE_ROLL_SECONDS:
+            return elapsed / self.INVITE_ROLL_SECONDS, False
+        returning = elapsed - self.INVITE_ROLL_SECONDS - self.INVITE_WAIT_SECONDS
+        if returning >= 0:
+            return max(0.0, 1 - returning / self.INVITE_ROLL_SECONDS), False
+        return 1.0, True
 
     # ---------- 状态、运动与自动保存 ----------
     def _on_state_changed(self, old_state: PetState, new_state: PetState):
@@ -929,6 +989,8 @@ class PetWindow(QWidget):
             self._clear_fetch()
         elif new_state != PetState.IDLE:
             self._returned_ball_direction = None
+            self._ball_invitation = None
+            self._set_ball_hovered(False)
         if new_state == PetState.SLEEP:
             self.play_sound(SLEEP_SOUND)
         elif old_state == PetState.SLEEP and self._active_sound == (SLEEP_SOUND, False):
@@ -976,10 +1038,13 @@ class PetWindow(QWidget):
             self.store.save(self.stats)
             self._save_elapsed = 0.0
         idle_frame = self.animator.idle_wag_frame()
+        self._update_ball_invitation(idle_frame is not None)
+        ball = self._playable_ball()
         frame = None
-        if idle_frame is not None and self._fetch_game is None and not self._reminder_active:
+        if (idle_frame is not None and self._fetch_game is None and not self._reminder_active
+                and (ball is None or ball[2])):
             bubble = self._bubble_text if self._bubble_remaining > 0 else ""
-            frame = idle_frame, bubble, self._returned_ball_direction
+            frame = idle_frame, bubble, ball, self._ball_hovered
         if frame is None or frame != self._last_idle_frame:
             self.update()
         self._last_idle_frame = frame
@@ -1083,7 +1148,12 @@ class PetWindow(QWidget):
                 self._set_position(target.x(), target.y())
             event.accept()
             return
-        self._track_stroke(event.position())
+        self._set_ball_hovered(self._over_playable_ball(event.position()))
+        if self._ball_hovered:
+            self._stroke_last_pos = None
+            self.animator.end_stroking()
+        else:
+            self._track_stroke(event.position())
         super().mouseMoveEvent(event)
 
     def _track_stroke(self, position: QPointF):
@@ -1108,7 +1178,7 @@ class PetWindow(QWidget):
         self._stroke_last_pos = QPointF(position)
         if self._stroke_reversals >= 2 and self._stroke_distance >= 70 and now - self._last_pet_time > 1.5:
             self._last_pet_time = now
-            self.pat(continuous=True)
+            self.pat(continuous=True, position=position)
             self._stroke_last_pos = None
 
     def mouseReleaseEvent(self, event: QMouseEvent):
@@ -1119,7 +1189,10 @@ class PetWindow(QWidget):
             elif self._was_dragged:
                 self.machine.on_drag_end()
             else:
-                self.pat()
+                if self._over_playable_ball(event.position()):
+                    self.start_fetch()
+                else:
+                    self.pat(position=event.position())
             self._was_dragged = False
             event.accept()
         else:
@@ -1129,7 +1202,7 @@ class PetWindow(QWidget):
         if event.button() == Qt.MouseButton.LeftButton:
             self._double_clicked = True
             if not self.wake():
-                self.pat()
+                self.pat(position=event.position())
             event.accept()
         else:
             super().mouseDoubleClickEvent(event)
@@ -1143,6 +1216,7 @@ class PetWindow(QWidget):
         super().enterEvent(event)
 
     def leaveEvent(self, event):
+        self._set_ball_hovered(False)
         self._cursor_near = False
         self._stroke_last_pos = None
         self.animator.end_stroking()
@@ -1153,18 +1227,70 @@ class PetWindow(QWidget):
         self.menu.exec(event.globalPos())
 
     # ---------- 绘制与退出 ----------
+    def _returned_ball_center(self) -> QPointF | None:
+        if (self._returned_ball_direction is not None and self.machine.state == PetState.IDLE
+                and self.machine.idle_action == IdleAction.SIT):
+            elapsed = self.animator.time - self._returned_ball_started
+            drop = min(1.0, elapsed / self.FETCH_DROP_SECONDS)
+            bounce = min(1.0, max(0.0, (elapsed - self.FETCH_DROP_SECONDS) / self.FETCH_BOUNCE_SECONDS))
+            x = 120 + self._returned_ball_direction * (69 + 13 * drop)
+            y = 107 + 98 * drop ** 2 - 13 * math.sin(math.pi * bounce)
+            return QPointF(x, y)
+        return None
+
+    def _returned_ball_settled(self) -> bool:
+        return self.animator.time - self._returned_ball_started >= self.FETCH_DROP_SECONDS + self.FETCH_BOUNCE_SECONDS
+
+    def _playable_ball(self) -> tuple[QPointF, float, bool] | None:
+        if self._ball_invitation is not None:
+            direction, _ = self._ball_invitation
+            roll, ready = self._invitation_roll()
+            distance = 48 + 34 * (roll * roll * (3 - 2 * roll))
+            return QPointF(120 + direction * distance, 205), 4 + 6 * roll, ready
+        if (center := self._returned_ball_center()) is not None:
+            return center, 10.0, self._returned_ball_settled()
+        return None
+
+    def _over_playable_ball(self, position: QPointF) -> bool:
+        ball = self._playable_ball()
+        if ball is None or not ball[2]:
+            return False
+        offset = position / (self.width() / WINDOW_SIZE) - ball[0]
+        return math.hypot(offset.x(), offset.y()) <= 15
+
+    def _set_ball_hovered(self, hovered: bool) -> None:
+        if hovered != self._ball_hovered:
+            self._ball_hovered = hovered
+            self.setCursor(Qt.CursorShape.PointingHandCursor if hovered else Qt.CursorShape.OpenHandCursor)
+            self.update()
+
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
         scale = self.width() / WINDOW_SIZE
         painter.scale(scale, scale)
-        self.animator.paint(painter, self._cursor_near, self._direction)
+        crouch = 0.0
+        if self._fetch_game is not None and self._fetch_game.elapsed < self.FETCH_CROUCH_SECONDS:
+            crouch = math.sin(math.pi * self._fetch_game.elapsed / self.FETCH_CROUCH_SECONDS)
+        painter.save()
+        if self._ball_invitation is not None:
+            direction, _ = self._ball_invitation
+            roll, _ = self._invitation_roll()
+            painter.translate(120, 200)
+            painter.rotate(direction * 5 * math.sin(math.pi * roll))
+            painter.translate(-120, -200)
+        self.animator.paint(painter, self._cursor_near, self._direction, crouch=crouch)
+        painter.restore()
         if self._fetch_game is not None and self._fetch_game.carrying:
             draw_fetch_ball(painter, QPointF(120 + self.animator.walk_direction * 69, 107), 10)
-        elif (self._returned_ball_direction is not None and self.machine.state == PetState.IDLE
-              and self.machine.idle_action == IdleAction.SIT):
-            draw_fetch_ball(painter, QPointF(120 + self._returned_ball_direction * 82, 205), 10)
+        elif (ball := self._playable_ball()) is not None:
+            center, radius, ready = ball
+            if self._ball_hovered and ready:
+                painter.setPen(QPen(QColor("#FFCB8F"), 1.7))
+                painter.setBrush(QColor(255, 202, 135, 85))
+                painter.drawEllipse(center, 15, 15)
+            draw_fetch_ball(painter, center, radius)
         if self._bubble_remaining > 0 and self._bubble_text:
             painter.setFont(QFont("Microsoft YaHei UI", 10, QFont.Weight.DemiBold))
             width = min(226, painter.fontMetrics().horizontalAdvance(self._bubble_text) + 26)

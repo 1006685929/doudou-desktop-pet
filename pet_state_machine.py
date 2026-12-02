@@ -59,7 +59,12 @@ class PetStateMachine(QObject):
         self.state = new_state
         self.state_elapsed = 0.0
         if new_state == PetState.IDLE:
+            previous_action = self.idle_action
             self._choose_idle_action()
+            if old_state == PetState.HAPPY and self.happy_reason == "pat" and previous_action in (
+                IdleAction.REST, IdleAction.SIT,
+            ):
+                self.idle_action = previous_action
         elif new_state == PetState.WALK:
             self.walk_duration = self.random.uniform(3.5, 7.0)
         self.state_changed.emit(old_state, new_state)

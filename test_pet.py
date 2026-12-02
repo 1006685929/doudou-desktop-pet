@@ -17,7 +17,7 @@ from pet_growth import Growth, GrowthStore
 from pet_settings import PetSettingsStore
 from pet_state_machine import HANDSHAKE_SECONDS, IdleAction, PetState, PetStateMachine
 from pet_stats import PetStats, StatsStore
-from pet_window import BARK_SOUND, FEED_SOUND, LEVEL_SOUND, SLEEP_SOUND, WAKE_SOUND, PetWindow, StatusDialog, resource_path
+from pet_window import BARK_SOUND, FEED_SOUND, LEVEL_SOUND, SLEEP_SOUND, WAKE_SOUND, WINDOW_SIZE, PetWindow, StatusDialog, resource_path
 from water_reminder import (
     REMINDER_TEXT,
     ReminderHours,
@@ -459,7 +459,11 @@ class WindowTests(unittest.TestCase):
     def test_stroking_closes_eyes_until_the_pointer_stops(self):
         animator = self.pet.animator
         self.pet.pat()
-        animator.advance(0.25)
+        animator.advance(0.06)
+        self.assertEqual(animator.pet_lids, 0)
+        animator.advance(0.16)
+        self.assertEqual(animator.pet_lids, 1)
+        animator.advance(0.30)
         self.assertEqual(animator.pet_lids, 0)
         self.pet.pat(continuous=True)
         animator.advance(0.25)
@@ -472,6 +476,58 @@ class WindowTests(unittest.TestCase):
         self.assertLess(animator.pet_lids, 2)
         animator.advance(0.25)
         self.assertEqual(animator.pet_lids, 0)
+
+    def test_petting_leans_toward_the_hand_and_returns_to_sitting(self):
+        self.pet.execute_command("坐下")
+        self.pet.tick()
+        self.pet.pat(continuous=True, position=QPointF(40, 80))
+        animator = self.pet.animator
+        animator.advance(0.25)
+        painter = Mock()
+        animator._draw_pet_reaction(painter)
+        painter.rotate.assert_called_once_with(-7.0)
+
+        self.pet.machine.state_elapsed = 2.4
+        self.pet.tick()
+        self.assertEqual(self.pet.machine.state, PetState.IDLE)
+        self.assertEqual(self.pet.machine.idle_action, IdleAction.SIT)
+
+    def test_idle_tilt_draws_and_finishes(self):
+        self.pet.machine.request_idle_action(IdleAction.REST)
+        animator = self.pet.animator
+        animator.advance(animator.SETTLE_SECONDS)
+        animator._idle_gesture_delay = 0.1
+
+        animator.advance(0.4)
+        self.assertIsNone(animator.idle_wag_frame())
+        painter = Mock()
+        self.assertTrue(animator._draw_tail_wag(painter))
+        self.assertLess(painter.rotate.call_args.args[0], 0)
+
+        animator.advance(animator.IDLE_TILT_SECONDS)
+        self.assertIsNotNone(animator.idle_wag_frame())
+
+    def test_idle_yawn_animates_and_petting_interrupts_it(self):
+        self.pet.machine.request_idle_action(IdleAction.SIT)
+        animator = self.pet.animator
+        animator.idle_action = IdleAction.SIT
+        animator.idle_elapsed = animator.SETTLE_SECONDS
+        animator.advance(animator.SETTLE_SECONDS)
+        animator._idle_gesture_delay = 0.01
+        with patch.object(animator.random, "random", return_value=0.0):
+            animator.advance(0.04)
+
+        painter = Mock()
+        self.assertTrue(animator._draw_idle_yawn(painter))
+        first_frame = painter.drawPixmap.call_args.args[2]
+        animator.advance(animator.IDLE_YAWN_FRAME_SECONDS)
+        self.assertTrue(animator._draw_idle_yawn(painter))
+        self.assertNotEqual(painter.drawPixmap.call_args.args[2], first_frame)
+        self.assertIsNone(animator.idle_wag_frame())
+
+        self.pet.pat()
+        self.assertFalse(animator._draw_idle_yawn(painter))
+        self.assertTrue(animator._draw_pet_reaction(painter))
 
     def test_commands(self):
         self.assertTrue(self.pet.execute_command("坐下"))
@@ -580,7 +636,7 @@ class WindowTests(unittest.TestCase):
                 self.assertIs(sheet, animator.wag_sheets[int(action == IdleAction.SIT)])
                 self.assertTrue(all(call.args[1] is animator.blink_sheet for call in draws[1:]))
 
-                animator.advance(animator.WAG_FRAME_SECONDS)
+                animator.advance(animator.WAG_FRAME_SECONDS / 1.75)
                 painter.reset_mock()
                 animator._draw_pet_reaction(painter)
                 self.assertNotEqual(painter.drawPixmap.call_args_list[0].args[2], source)
@@ -724,6 +780,47 @@ class WindowTests(unittest.TestCase):
         buttons["关闭"].click()
         self.assertFalse(dialog.isVisible())
 
+    def test_idle_ball_invitation_is_quiet_and_starts_fetch_when_clicked(self):
+        self.pet.machine.request_idle_action(IdleAction.SIT)
+        self.pet.machine.inactivity = self.pet.INVITE_AFTER_SECONDS
+        self.pet._cursor_near = False
+        self.pet.animator.advance(self.pet.animator.SETTLE_SECONDS)
+        self.pet.machine.state_elapsed = self.pet.animator.SETTLE_SECONDS
+        with patch.object(self.pet, "play_sound") as sound:
+            self.pet.tick()
+        sound.assert_not_called()
+        self.assertEqual(self.pet._bubble_remaining, 0)
+        self.assertFalse(self.pet._playable_ball()[2])
+        self.pet.animator.advance(self.pet.INVITE_ROLL_SECONDS + 0.01)
+        center, _, ready = self.pet._playable_ball()
+        self.assertTrue(ready)
+        point = center * (self.pet.width() / WINDOW_SIZE)
+        event = QMouseEvent(
+            QEvent.Type.MouseButtonRelease, point, QPointF(self.pet.pos()) + point,
+            Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+        )
+        self.pet.mouseReleaseEvent(event)
+        self.assertIsNotNone(self.pet._fetch_game)
+        self.assertIsNone(self.pet._ball_invitation)
+
+    def test_ignored_ball_invitation_retracts_and_respects_cooldown(self):
+        self.pet.machine.request_idle_action(IdleAction.SIT)
+        self.pet.machine.inactivity = self.pet.INVITE_AFTER_SECONDS
+        self.pet._cursor_near = False
+        self.pet._update_ball_invitation(quiet_pose=True)
+
+        self.pet.animator.advance(self.pet.INVITE_ROLL_SECONDS + self.pet.INVITE_WAIT_SECONDS + 0.1)
+        self.pet._update_ball_invitation(quiet_pose=True)
+        _, radius, ready = self.pet._playable_ball()
+        self.assertFalse(ready)
+        self.assertLess(radius, 10)
+
+        self.pet.animator.advance(self.pet.INVITE_ROLL_SECONDS)
+        self.pet._update_ball_invitation(quiet_pose=True)
+        self.assertIsNone(self.pet._playable_ball())
+        self.pet._update_ball_invitation(quiet_pose=True)
+        self.assertIsNone(self.pet._ball_invitation)
+
     def test_fetch_button_runs_out_carries_ball_and_returns(self):
         dialog = self.pet._create_command_dialog()
         button = next(button for button in dialog.findChildren(QPushButton) if button.text() == "捡球")
@@ -734,6 +831,7 @@ class WindowTests(unittest.TestCase):
         self.assertIsNotNone(game)
         self.pet._update_movement(0.04)
         self.assertTrue(self.pet._fetch_ball.isVisible())
+        self.assertEqual(self.pet._exact_x, origin[0])
 
         for _ in range(100):
             self.pet._update_movement(0.04)
@@ -753,8 +851,32 @@ class WindowTests(unittest.TestCase):
         self.assertIsNotNone(self.pet._returned_ball_direction)
         self.assertTrue(dialog.isVisible())
 
-        button.click()
+        mouth = self.pet._returned_ball_center()
+        self.pet.animator.advance(self.pet.FETCH_DROP_SECONDS)
+        floor = self.pet._returned_ball_center()
+        self.assertGreater(floor.y(), mouth.y())
+
+        self.pet.animator.advance(self.pet.FETCH_BOUNCE_SECONDS / 2)
+        self.assertLess(self.pet._returned_ball_center().y(), floor.y())
+        self.assertFalse(self.pet._returned_ball_settled())
+
+        self.pet.animator.advance(self.pet.FETCH_BOUNCE_SECONDS)
+        self.pet.set_pet_size(320)
+        point = self.pet._returned_ball_center() * (self.pet.width() / WINDOW_SIZE)
+        move = QMouseEvent(
+            QEvent.Type.MouseMove, point, QPointF(self.pet.pos()) + point,
+            Qt.MouseButton.NoButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+        )
+        self.pet.mouseMoveEvent(move)
+        self.assertTrue(self.pet._ball_hovered)
+        self.assertEqual(self.pet.cursor().shape(), Qt.CursorShape.PointingHandCursor)
+        event = QMouseEvent(
+            QEvent.Type.MouseButtonRelease, point, QPointF(self.pet.pos()) + point,
+            Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+        )
+        self.pet.mouseReleaseEvent(event)
         self.assertIsNotNone(self.pet._fetch_game)
+        self.assertFalse(self.pet._ball_hovered)
         self.pet.execute_command("停下")
         self.assertIsNone(self.pet._fetch_game)
         self.assertFalse(self.pet._fetch_ball.isVisible())
