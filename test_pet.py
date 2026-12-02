@@ -9,7 +9,7 @@ from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QEvent, QPointF, Qt
+from PySide6.QtCore import QEvent, QPointF, QRect, Qt
 from PySide6.QtGui import QMouseEvent
 from PySide6.QtWidgets import QApplication, QDialog, QLabel, QLineEdit, QPushButton
 
@@ -406,6 +406,15 @@ class WindowTests(unittest.TestCase):
                 self.pet.pat()
             play.assert_called_once_with(LEVEL_SOUND)
 
+    def test_bark_command_plays_during_level_up(self):
+        with (
+            patch.object(self.pet.growth_store, "record", return_value=(1, True)),
+            patch.object(self.pet, "play_sound") as play,
+        ):
+            self.assertTrue(self.pet.execute_command("叫一个"))
+        play.assert_called_once_with(BARK_SOUND, reminder=False)
+        self.assertEqual(self.pet.animator.command_clip[0], "bark")
+
     def test_reminder_only_and_mute_filter_sound(self):
         effect = Mock()
         from PySide6.QtMultimedia import QSoundEffect
@@ -482,6 +491,99 @@ class WindowTests(unittest.TestCase):
             area = self.pet.current_screen_area()
             self.assertEqual(self.pet.x(), area.right() - self.pet.width() - 24)
             self.assertEqual(self.pet.y(), area.bottom() - self.pet.height() + 1)
+
+    def test_return_to_corner_stops_walking(self):
+        self.pet.machine.request_walk()
+        self.pet.return_to_corner()
+        corner = self.pet.pos()
+
+        self.pet.tick()
+
+        self.assertEqual(self.pet.machine.state, PetState.IDLE)
+        self.assertEqual(self.pet.machine.idle_action, IdleAction.REST)
+        self.assertEqual(self.pet.pos(), corner)
+        self.assertEqual(self.pet._direction, -1)
+
+    def test_idle_skips_identical_frames_and_repaints_on_tail_and_bubble_changes(self):
+        self.pet.machine.request_idle_action(IdleAction.SIT)
+        self.pet.animator.idle_action = IdleAction.SIT
+        animator = self.pet.animator
+        with (
+            patch.object(self.pet, "update") as repaint,
+            patch("pet_window.time.monotonic", return_value=self.pet._last_tick),
+        ):
+            animator.advance(animator.SETTLE_SECONDS)
+            self.pet.machine.state_elapsed = animator.SETTLE_SECONDS
+            self.pet.tick()
+            self.pet.tick()
+            repaint.assert_called_once()
+
+            animator.advance(animator.WAG_FRAME_SECONDS)
+            self.pet.tick()
+            self.assertEqual(repaint.call_count, 2)
+
+            self.pet._bubble_text = "汪"
+            self.pet._bubble_remaining = 0.002
+            self.pet.tick()
+            self.pet.tick()
+            self.assertEqual(repaint.call_count, 4)
+
+    def test_pet_returns_to_visible_area_when_screen_geometry_changes(self):
+        self.pet._set_position(1900, 900)
+        self.pet.machine.request_idle_action(IdleAction.REST)
+        area = QRect(0, 0, 1280, 720)
+        with patch.object(self.pet, "current_screen_area", return_value=area):
+            self.pet.tick()
+            self.assertTrue(area.contains(self.pet.frameGeometry()))
+            self.pet.set_pet_size(320)
+            self.assertTrue(area.contains(self.pet.frameGeometry()))
+            self.pet.return_to_corner()
+            self.assertEqual(self.pet.frameGeometry().bottom(), area.bottom())
+
+    def test_settled_sleep_slows_refresh_until_wake(self):
+        self.pet.machine.request_sleep()
+        self.pet.tick()
+        self.assertEqual(self.pet.timer.interval(), self.pet.ACTIVE_TICK_MS)
+
+        self.pet.animator.advance(self.pet.animator.SETTLE_SECONDS)
+        self.pet.tick()
+        self.assertEqual(self.pet.timer.interval(), self.pet.SLEEP_TICK_MS)
+
+        self.pet.wake()
+        self.assertEqual(self.pet.timer.interval(), self.pet.ACTIVE_TICK_MS)
+
+    def test_greeting_and_bark_draw_facing_left(self):
+        animator = self.pet.animator
+        painter = Mock()
+        self.pet.greet()
+        animator._draw_dog(painter, PetState.HAPPY, False, 1)
+        painter.scale.assert_called_once_with(-1, 1)
+
+        painter.reset_mock()
+        self.pet.execute_command("叫一个")
+        self.assertTrue(animator._draw_command_action(painter))
+        painter.scale.assert_called_once_with(-1, 1)
+
+    def test_petting_draws_wag_frames_with_closed_eyelids(self):
+        animator = self.pet.animator
+        for action in (IdleAction.REST, IdleAction.SIT):
+            with self.subTest(action=action):
+                self.pet.machine.request_idle_action(action)
+                animator.idle_action = action
+                self.pet.pat(continuous=True)
+                animator.advance(0.2)
+                painter = Mock()
+                self.assertTrue(animator._draw_pet_reaction(painter))
+                draws = painter.drawPixmap.call_args_list
+                self.assertEqual(len(draws), 3)
+                _, sheet, source = draws[0].args
+                self.assertIs(sheet, animator.wag_sheets[int(action == IdleAction.SIT)])
+                self.assertTrue(all(call.args[1] is animator.blink_sheet for call in draws[1:]))
+
+                animator.advance(animator.WAG_FRAME_SECONDS)
+                painter.reset_mock()
+                animator._draw_pet_reaction(painter)
+                self.assertNotEqual(painter.drawPixmap.call_args_list[0].args[2], source)
 
     def test_dragged_pet_stays_where_released(self):
         area = self.pet.current_screen_area()

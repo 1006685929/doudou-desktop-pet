@@ -160,7 +160,18 @@ pyinstaller --noconfirm --clean --onefile --windowed ^
 dist\DouDou.exe
 ```
 
-现有的 Windows EXE 不能直接运行在 macOS 上；如需 Mac 独立程序，需要在 Mac 上重新安装依赖并使用 PyInstaller 构建。
+## 构建 macOS 应用
+
+在 Mac 上按前面的步骤创建虚拟环境并安装项目依赖，然后在项目目录中执行：
+
+```bash
+python -m pip install pyinstaller
+python -m PyInstaller --noconfirm --windowed --onedir \
+  --name DouDou --osx-bundle-identifier com.workbuddy.doudou \
+  --add-data "assets:assets" main.py
+```
+
+在 Finder 中双击 `dist/DouDou.app` 即可启动。应用的处理器架构取决于构建时使用的 Python 和 PySide6。
 
 ## 本地数据
 

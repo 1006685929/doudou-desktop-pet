@@ -236,6 +236,9 @@ class StatusDialog(QDialog):
 
 
 class PetWindow(QWidget):
+    ACTIVE_TICK_MS = 40
+    SLEEP_TICK_MS = 80
+
     def __init__(
         self,
         stats_store: StatsStore | None = None,
@@ -271,6 +274,7 @@ class PetWindow(QWidget):
         self.setMouseTracking(True)
 
         self._last_tick = time.monotonic()
+        self._last_idle_frame = None
         self._save_elapsed = 0.0
         # 只响应小狗自身窗口的 enter/leave，不轮询全局鼠标位置。
         self._cursor_near = False
@@ -314,7 +318,7 @@ class PetWindow(QWidget):
         self.reminders.reminder_snoozed.connect(self._on_reminder_snoozed)
 
         self.timer = QTimer(self)
-        self.timer.setInterval(40)
+        self.timer.setInterval(self.ACTIVE_TICK_MS)
         self.timer.timeout.connect(self.tick)
         self.timer.start()
 
@@ -453,6 +457,10 @@ class PetWindow(QWidget):
             self.set_pet_size(size)
 
     def return_to_corner(self):
+        self._clear_fetch()
+        if self.machine.state in (PetState.WALK, PetState.IDLE):
+            self.machine.request_idle_action(IdleAction.REST)
+        self._direction = -1
         self._walk_velocity = 0.0
         self.animator.walking_to_stop = False
         area = self.current_screen_area()
@@ -761,7 +769,7 @@ class PetWindow(QWidget):
         elif any(word in text for word in ("叫一个", "汪汪", "说话", "你好", "在吗")):
             if not self.pat(nuzzle=False):
                 self.show_bubble("主人！汪汪！")
-                self.bark()
+            self.bark()
             if self.machine.state == PetState.HAPPY:
                 self.animator.start_command_action("bark")
         else:
@@ -795,9 +803,11 @@ class PetWindow(QWidget):
             self._stroke_feedback_until = 0.0
         feedback = f"好感度 +{gained:.1f}" if gained >= 0.05 else "豆豆很享受你的抚摸"
         self._save_elapsed = 8.0
-        return self._show_growth_feedback("pat", feedback)
+        return self._show_growth_feedback("pat", feedback, play_level_sound=nuzzle)
 
-    def _show_growth_feedback(self, action: str, feedback: str, *, earns_xp: bool = True) -> bool:
+    def _show_growth_feedback(
+        self, action: str, feedback: str, *, earns_xp: bool = True, play_level_sound: bool = True,
+    ) -> bool:
         earned, leveled_up = self.growth_store.record(action, earns_xp=earns_xp)
         if leveled_up:
             self.animator.emit_hearts(12)
@@ -806,7 +816,8 @@ class PetWindow(QWidget):
             if level == HANDSHAKE_LEVEL:
                 message = f"升到 Lv. {level}，解锁握手！"
             self.show_bubble(message, 4.0)
-            self.play_sound(LEVEL_SOUND)
+            if play_level_sound:
+                self.play_sound(LEVEL_SOUND)
         else:
             self.show_bubble(f"{feedback} · 经验 +{earned}" if earned else feedback)
         return leveled_up
@@ -912,6 +923,8 @@ class PetWindow(QWidget):
 
     # ---------- 状态、运动与自动保存 ----------
     def _on_state_changed(self, old_state: PetState, new_state: PetState):
+        if self.timer.interval() != self.ACTIVE_TICK_MS:
+            self.timer.setInterval(self.ACTIVE_TICK_MS)
         if new_state != PetState.WALK and self._fetch_game is not None:
             self._clear_fetch()
         elif new_state != PetState.IDLE:
@@ -962,7 +975,24 @@ class PetWindow(QWidget):
         if self._save_elapsed >= 8.0:
             self.store.save(self.stats)
             self._save_elapsed = 0.0
-        self.update()
+        idle_frame = self.animator.idle_wag_frame()
+        frame = None
+        if idle_frame is not None and self._fetch_game is None and not self._reminder_active:
+            bubble = self._bubble_text if self._bubble_remaining > 0 else ""
+            frame = idle_frame, bubble, self._returned_ball_direction
+        if frame is None or frame != self._last_idle_frame:
+            self.update()
+        self._last_idle_frame = frame
+
+        settled_sleep = (
+            self.machine.state == PetState.SLEEP
+            and self.animator.transition_elapsed >= self.animator.SETTLE_SECONDS
+            and not self.animator.hearts
+            and not self._reminder_active
+        )
+        interval = self.SLEEP_TICK_MS if settled_sleep else self.ACTIVE_TICK_MS
+        if self.timer.interval() != interval:
+            self.timer.setInterval(interval)
 
     def _update_movement(self, dt: float):
         state = self.machine.state

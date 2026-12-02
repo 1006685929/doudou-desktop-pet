@@ -276,6 +276,17 @@ class DogAnimator:
             self._draw_eye_frame(painter, row=self.pet_pose_row, frame=eyelid_frame, lift=lift)
         return True
 
+    def idle_wag_frame(self) -> tuple[IdleAction, int, int] | None:
+        if not self._can_blink() or self.walking_to_stop or self.hearts:
+            return None
+        if self.wag_sheets[int(self.idle_action == IdleAction.SIT)].isNull():
+            return None
+        return self.idle_action, self._wag_frame_index(self._wag_elapsed), self._blink_frame()
+
+    def _wag_frame_index(self, elapsed: float) -> int:
+        step = int(elapsed / self.WAG_FRAME_SECONDS) % len(self.WAG_FRAMES)
+        return self.WAG_FRAMES[step]
+
     def _draw_tail_wag(self, painter: QPainter) -> bool:
         if not self._can_blink():
             return False
@@ -291,8 +302,7 @@ class DogAnimator:
         sheet = self.wag_sheets[int(sitting)]
         if sheet.isNull():
             return False
-        step = int(elapsed / self.WAG_FRAME_SECONDS) % len(self.WAG_FRAMES)
-        frame = self.WAG_FRAMES[step]
+        frame = self._wag_frame_index(elapsed)
         width = sheet.width() // 3
         floor = sheet.height() * (389 if sitting else 410) / 450
         scale = 216 / width
